@@ -429,6 +429,16 @@ export const CLASSIFICATION_TREE: ClassificationGroup[] = [
           option("阿里云"), option("腾讯云"),
         ]),
       },
+      {
+        id: "account.two-factor",
+        label: "两步验证",
+        templateId: "two-factor",
+        fieldDefaults: { mode: "totp", algorithm: "SHA1", digits: "6", period: "30", counter: "0" },
+        providers: withDefaultProviders([
+          option("GitHub"), option("GitLab"), option("Google"), option("Microsoft"),
+          option("Cloudflare"), option("AWS"), option("阿里云"), option("腾讯云"),
+        ]),
+      },
     ],
   },
   {
@@ -467,6 +477,7 @@ export const CLASSIFICATION_LEAF_BY_ID = new Map(CLASSIFICATION_LEAVES.map((leaf
 const DEFAULT_CATEGORY_BY_TYPE: Record<string, string> = {
   "api-key": "development.api-key",
   login: "account.login",
+  "two-factor": "account.two-factor",
   database: "database.legacy",
   "object-storage": "cloud.object-storage",
   ssh: "cloud.ssh",

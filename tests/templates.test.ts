@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { TEMPLATE_BY_ID } from "../src/shared/templates";
 
 describe("secret templates", () => {
+  it("provides a TOTP and HOTP two-factor template", () => {
+    const template = TEMPLATE_BY_ID.get("two-factor");
+    expect(template?.name).toBe("两步验证");
+    expect(template?.fields.map((field) => field.id)).toEqual([
+      "mode", "issuer", "account", "secret", "algorithm", "digits", "period", "counter", "recoveryCodes",
+    ]);
+    expect(template?.fields.find((field) => field.id === "counter")?.visibleWhen).toEqual({ fieldId: "mode", value: "hotp" });
+  });
+
   it("provides an object storage credential template", () => {
     const template = TEMPLATE_BY_ID.get("object-storage");
     expect(template?.name).toBe("对象存储");

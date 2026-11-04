@@ -17,6 +17,7 @@ export type SecretFieldDefinition = {
   hidden?: boolean;
   generate?: "random";
   uploadAccept?: string;
+  visibleWhen?: { fieldId: string; value: string };
 };
 
 export type SecretTemplate = {

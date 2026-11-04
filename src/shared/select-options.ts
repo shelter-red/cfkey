@@ -124,3 +124,19 @@ export const MAIL_ENCRYPTION_OPTIONS: SecretFieldOption[] = [
   { label: "无加密", value: "none" },
   { label: "其他", value: "其他" },
 ];
+
+export const OTP_MODE_OPTIONS: SecretFieldOption[] = [
+  { label: "TOTP（基于时间）", value: "totp" },
+  { label: "HOTP（基于计数器）", value: "hotp" },
+];
+
+export const OTP_ALGORITHM_OPTIONS: SecretFieldOption[] = [
+  { label: "SHA-1", value: "SHA1" },
+  { label: "SHA-256", value: "SHA256" },
+  { label: "SHA-512", value: "SHA512" },
+];
+
+export const OTP_DIGITS_OPTIONS: SecretFieldOption[] = [
+  { label: "6 位", value: "6" },
+  { label: "8 位", value: "8" },
+];

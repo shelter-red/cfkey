@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ShieldCheck, Sparkles, Upload } from "@lucide/vue";
+import { Link, ShieldCheck, Sparkles, Upload } from "@lucide/vue";
 import {
   NButton, NCascader, NCheckbox, NDivider, NFlex, NForm, NFormItem, NFormItemGi, NGrid,
   NIcon, NInput, NModal, NSelect, NText, NUpload,
@@ -10,6 +10,7 @@ import type { SecretFieldDefinition, SecretTemplate } from "@shared/types";
 import type { FormState, SelectOption } from "../types";
 import MnemonicField from "./MnemonicField.vue";
 import { computed, ref } from "vue";
+import { parseOtpAuthUri } from "@shared/otp";
 
 const props = defineProps<{
   show: boolean;
@@ -33,7 +34,12 @@ const emit = defineEmits<{
 
 const MAX_IMPORTED_FIELD_BYTES = 60 * 1024;
 const attempted = ref(false);
-const visibleFields = computed(() => props.template.fields.filter((field) => !field.hidden));
+const otpUri = ref("");
+const otpUriError = ref("");
+const visibleFields = computed(() => props.template.fields.filter((field) => {
+  if (field.hidden) return false;
+  return !field.visibleWhen || props.form.fields[field.visibleWhen.fieldId] === field.visibleWhen.value;
+}));
 
 /** Selects are advisory: an unlisted value is kept verbatim and an empty one becomes "". */
 function setFieldValue(fieldId: string, value: string | number | null): void {
@@ -64,8 +70,36 @@ function submit() {
 }
 
 function close(value: boolean) {
-  if (!value) attempted.value = false;
+  if (!value) {
+    attempted.value = false;
+    otpUri.value = "";
+    otpUriError.value = "";
+  }
   emit("update:show", value);
+}
+
+function parseOtpUri() {
+  if (!otpUri.value.trim()) return;
+  try {
+    const parsed = parseOtpAuthUri(otpUri.value);
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key !== "recoveryCodes") props.form.fields[key] = value;
+    }
+    if (props.form.type !== "two-factor") emit("selectCategory", "account.two-factor");
+    otpUriError.value = "";
+    emit("imported", `已解析 ${parsed.mode.toUpperCase()} 地址`);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    otpUriError.value = ({
+      OTP_URI_INVALID: "otpauth 地址格式无效",
+      OTP_MODE_INVALID: "只支持 TOTP 或 HOTP 地址",
+      OTP_SECRET_INVALID: "地址中的验证密钥无效",
+      OTP_ALGORITHM_INVALID: "地址中的算法不受支持",
+      OTP_DIGITS_INVALID: "地址中的验证码位数只能是 6 或 8",
+      OTP_PERIOD_INVALID: "地址中的周期无效",
+      OTP_COUNTER_INVALID: "HOTP 地址缺少有效计数器",
+    } as Record<string, string>)[code] ?? "otpauth 地址无法解析";
+  }
 }
 
 async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInfo): Promise<boolean> {
@@ -132,6 +166,15 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
           <NText depth="3">{{ template.description }}</NText>
         </NFlex>
       </NDivider>
+
+      <NFormItem v-if="form.type === 'two-factor'" label="导入 otpauth 地址" :feedback="otpUriError || '粘贴验证器应用提供的 otpauth:// 地址，可自动填写下方字段。'" :validation-status="otpUriError ? 'error' : undefined">
+        <NFlex vertical :size="8" class="otp-import-field">
+          <NInput v-model:value="otpUri" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" placeholder="otpauth://totp/... 或 otpauth://hotp/..." @blur="parseOtpUri" />
+          <NButton size="small" secondary :disabled="!otpUri.trim()" @click="parseOtpUri">
+            <template #icon><NIcon><Link /></NIcon></template>解析地址
+          </NButton>
+        </NFlex>
+      </NFormItem>
 
       <NFlex vertical class="field-stack">
         <NFormItem

@@ -64,6 +64,8 @@ const secretData = ref<VaultSecretData | null>(null);
 const secretItemId = ref("");
 const secretLoading = ref(false);
 const secretError = ref("");
+const otpCode = ref("");
+const otpBusy = ref(false);
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
 const emptyForm = (): FormState => ({
@@ -89,7 +91,8 @@ const viewMode = computed<ViewMode>({
   },
 });
 const canSave = computed(() => Boolean(form.name.trim()) && formTemplate.value.fields
-  .filter((field) => field.required && !field.hidden)
+  .filter((field) => field.required && !field.hidden
+    && (!field.visibleWhen || form.fields[field.visibleWhen.fieldId] === field.visibleWhen.value))
   .every((field) => Boolean(form.fields[field.id]?.trim())));
 
 function normalizeSession(value: unknown): SessionState {
@@ -312,6 +315,8 @@ function clearSecretData() {
   secretLoading.value = false;
   secretError.value = "";
   copiedField.value = "";
+  otpCode.value = "";
+  otpBusy.value = false;
 }
 
 async function loadSecretData(item: VaultItem, force = false) {
@@ -321,6 +326,7 @@ async function loadSecretData(item: VaultItem, force = false) {
   secretError.value = "";
   secretData.value = null;
   secretItemId.value = itemId;
+  otpCode.value = "";
   try {
     const result = await api<{ secretData: VaultSecretData }>(`/api/items/${itemId}/access`, { method: "POST" });
     if (selectedId.value === itemId) secretData.value = result.secretData;
@@ -341,6 +347,24 @@ async function copyField(fieldId: string) {
     window.setTimeout(() => { if (copiedField.value === fieldId) copiedField.value = ""; }, 1600);
     announce("已复制");
   } catch (value) { showError(value); }
+}
+
+async function generateOtp(item: VaultItem) {
+  if (item.type !== "two-factor" || otpBusy.value) return;
+  otpBusy.value = true;
+  try {
+    const result = await api<{ code: string; counter: string; updatedAt: number }>(`/api/items/${item.id}/otp/next`, { method: "POST" });
+    if (selectedId.value === item.id && secretData.value) {
+      secretData.value.fields.counter = result.counter;
+      otpCode.value = result.code;
+      item.updatedAt = result.updatedAt;
+    }
+    announce("HOTP 验证码已生成");
+  } catch (value) {
+    if (value instanceof ApiError && value.status === 401) return logout();
+    showError(value);
+    if (value instanceof ApiError && value.code === "OTP_COUNTER_CONFLICT") await loadSecretData(item, true);
+  } finally { otpBusy.value = false; }
 }
 
 async function openEdit(item: VaultItem) {
@@ -499,9 +523,10 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
           <VaultDetailPane
             :selected="selected" :trash="trashFilter" :secret-data="secretData"
             :secret-loading="secretLoading" :secret-error="secretError" :copied-field="copiedField"
+            :otp-code="otpCode" :otp-busy="otpBusy"
             @close="closeDetail" @favorite="toggleFavorite" @edit="openEdit"
             @restore="restoreItem" @remove="removeItem" @retry="loadSecretData($event, true)" @copy="copyField"
-            @error="showError"
+            @generate-otp="generateOtp" @error="showError"
           />
         </NLayout>
       </template>

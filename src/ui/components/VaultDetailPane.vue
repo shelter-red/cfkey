@@ -10,6 +10,7 @@ import { TEMPLATE_BY_ID } from "@shared/templates";
 import type { SecretFieldDefinition, VaultItem, VaultSecretData } from "@shared/types";
 import { formatShortDate } from "../format";
 import MnemonicViewer from "./MnemonicViewer.vue";
+import OtpViewer from "./OtpViewer.vue";
 
 const props = defineProps<{
   selected: VaultItem | null;
@@ -18,6 +19,8 @@ const props = defineProps<{
   secretLoading: boolean;
   secretError: string;
   copiedField: string;
+  otpCode: string;
+  otpBusy: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -29,11 +32,14 @@ const emit = defineEmits<{
   retry: [item: VaultItem];
   copy: [fieldId: string];
   error: [value: unknown];
+  generateOtp: [item: VaultItem];
 }>();
 
 function visibleFields(item: VaultItem): SecretFieldDefinition[] {
   const template = TEMPLATE_BY_ID.get(item.type);
-  return template?.fields.filter((field) => !field.hidden && Boolean(props.secretData?.fields[field.id])) ?? [];
+  return template?.fields.filter((field) => !field.hidden
+    && (!field.visibleWhen || props.secretData?.fields[field.visibleWhen.fieldId] === field.visibleWhen.value)
+    && Boolean(props.secretData?.fields[field.id])) ?? [];
 }
 </script>
 
@@ -97,6 +103,14 @@ function visibleFields(item: VaultItem): SecretFieldDefinition[] {
             <NButton size="small" @click="emit('retry', selected)">重新加载</NButton>
           </NFlex>
         </NAlert>
+        <OtpViewer
+          v-else-if="secretData && selected.type === 'two-factor'"
+          :fields="secretData.fields"
+          :hotp-code="otpCode"
+          :hotp-busy="otpBusy"
+          @generate="emit('generateOtp', selected)"
+          @error="emit('error', $event)"
+        />
         <NList v-else-if="secretData && visibleFields(selected).length" bordered class="secret-list">
           <NListItem v-for="field in visibleFields(selected)" :key="field.id">
             <NFlex v-if="field.kind === 'mnemonic'" class="secret-row secret-row--mnemonic" vertical :size="6">

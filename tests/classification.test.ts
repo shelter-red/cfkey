@@ -57,6 +57,11 @@ describe("classification tree", () => {
     expect(fieldDefaultsForCategory("other.generic")).toEqual({});
   });
 
+  it("maps two-factor records to the account classification", () => {
+    expect(defaultCategoryForType("two-factor")).toBe("account.two-factor");
+    expect(fieldDefaultsForCategory("account.two-factor")).toMatchObject({ mode: "totp", algorithm: "SHA1", digits: "6", period: "30", counter: "0" });
+  });
+
   it("derives database engines from database leaves only", () => {
     const engineValues = new Set(DATABASE_ENGINE_OPTIONS.map((option) => option.value));
     for (const leaf of CLASSIFICATION_LEAVES.filter((item) => item.templateId === "database" && item.id !== "database.legacy")) {

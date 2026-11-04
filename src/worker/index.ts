@@ -22,6 +22,7 @@ import {
 } from "../shared/classification";
 import { REQUIRED_SECRET_NAMES } from "../shared/config";
 import { TEMPLATE_BY_ID } from "../shared/templates";
+import { generateOtpCode, normalizeOtpFields, otpFieldsToRecord, validateOtpSecretData } from "../shared/otp";
 import type { ItemInput, VaultItemPage, VaultSecretData } from "../shared/types";
 import {
   constantTimeEqual,
@@ -132,6 +133,7 @@ function validateInput(payload: ItemInput, requireSecret: boolean) {
   }
 
   let secretData = validSecret ? payload.secretData : undefined;
+  if (secretData && type === "two-factor") secretData = validateOtpSecretData(secretData);
   if (secretData && type === "database") {
     const engine = databaseEngineForCategory(category);
     if (engine) secretData = { ...secretData, fields: { ...secretData.fields, engine } };
@@ -156,6 +158,15 @@ function errorResponse(error: unknown, c: Context<Bindings>) {
     ITEM_CATEGORY_INVALID: ["分类与密钥类型不匹配", 400],
     ITEM_SECRET_REQUIRED: ["请填写密钥字段", 400],
     ITEM_SECRET_TOO_LARGE: ["单条密钥内容不能超过 64KB", 413],
+    OTP_MODE_INVALID: ["两步验证方式无效", 400],
+    OTP_SECRET_INVALID: ["验证密钥不是有效的 Base32 密钥", 400],
+    OTP_ALGORITHM_INVALID: ["两步验证算法无效", 400],
+    OTP_DIGITS_INVALID: ["验证码位数只能是 6 或 8", 400],
+    OTP_PERIOD_INVALID: ["验证码周期无效", 400],
+    OTP_COUNTER_INVALID: ["HOTP 计数器无效", 400],
+    OTP_TYPE_REQUIRED: ["只有两步验证条目支持生成验证码", 400],
+    OTP_HOTP_REQUIRED: ["只有 HOTP 条目支持生成下一码", 400],
+    OTP_COUNTER_CONFLICT: ["HOTP 计数器已被更新，请重新生成", 409],
     ITEM_NOT_FOUND: ["密钥不存在", 404],
     ITEM_NOT_DELETED: ["只能永久删除回收站中的密钥", 409],
     VAULT_DECRYPT_FAILED: ["密钥解密失败，请检查部署主密钥", 500],
@@ -417,6 +428,30 @@ app.post("/api/items/:id/access", async (c) => {
   ).bind(c.req.param("id")).first<VaultCipherRow>();
   if (!row) throw new Error("ITEM_NOT_FOUND");
   return c.json({ secretData: await readSecretData(c, row) });
+});
+
+app.post("/api/items/:id/otp/next", async (c) => {
+  const id = c.req.param("id");
+  const row = await c.env.DB.prepare(
+    "SELECT id, type, ciphertext, encryption_iv, encryption_version, updated_at FROM vault_item WHERE id = ? AND deleted_at IS NULL",
+  ).bind(id).first<VaultCipherRow & { updated_at: number }>();
+  if (!row) throw new Error("ITEM_NOT_FOUND");
+  if (row.type !== "two-factor") throw new Error("OTP_TYPE_REQUIRED");
+
+  const data = await readSecretData(c, row);
+  const config = normalizeOtpFields(data.fields);
+  if (config.mode !== "hotp") throw new Error("OTP_HOTP_REQUIRED");
+  if (config.counter >= Number.MAX_SAFE_INTEGER) throw new Error("OTP_COUNTER_INVALID");
+  const code = await generateOtpCode(config, config.counter);
+  const nextFields = otpFieldsToRecord({ ...config, counter: config.counter + 1 });
+  const encrypted = await encryptSecretData(c.env.VAULT_MASTER_SECRET, id, row.type, { ...data, fields: nextFields });
+  const updatedAt = Math.max(Date.now(), row.updated_at + 1);
+  const result = await c.env.DB.prepare(
+    `UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ?, updated_at = ?
+     WHERE id = ? AND updated_at = ? AND deleted_at IS NULL`,
+  ).bind(encrypted.ciphertext, encrypted.iv, encrypted.version, updatedAt, id, row.updated_at).run();
+  if (result.meta.changes === 0) throw new Error("OTP_COUNTER_CONFLICT");
+  return c.json({ code, counter: String(config.counter + 1), updatedAt });
 });
 
 app.delete("/api/items/:id", async (c) => {
