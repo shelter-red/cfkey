@@ -108,6 +108,7 @@ function visibleFields(item: VaultItem): SecretFieldDefinition[] {
           :fields="secretData.fields"
           :hotp-code="otpCode"
           :hotp-busy="otpBusy"
+          :read-only="trash"
           @generate="emit('generateOtp', selected)"
           @error="emit('error', $event)"
         />

@@ -137,6 +137,50 @@ describe("stateless authentication", () => {
     expect(writeCount).toBe(0);
   });
 
+  it("allows authenticated access to encrypted content in the recycle bin", async () => {
+    const encrypted = await encryptSecretData(env.VAULT_MASTER_SECRET, "deleted-1", "generic", {
+      fields: { secret: "recycle-bin-secret" },
+      notes: "deleted item",
+    });
+    const row: VaultItemRow = {
+      id: "deleted-1",
+      name: "Deleted",
+      name_normalized: "deleted",
+      type: "generic",
+      provider: "",
+      provider_normalized: "",
+      category: "",
+      tags_json: "[]",
+      favorite: 0,
+      ciphertext: encrypted.ciphertext,
+      encryption_iv: encrypted.iv,
+      encryption_version: encrypted.version,
+      deleted_at: 123,
+      created_at: 1,
+      updated_at: 2,
+    };
+    let sql = "";
+    const db = {
+      prepare(query: string) {
+        sql = query;
+        return {
+          bind: () => ({ first: async () => row }),
+        };
+      },
+    } as unknown as D1Database;
+    const token = await createSignedToken(env.SESSION_SECRET, 60);
+    const response = await app.request(url("/api/items/deleted-1/access"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${token}` },
+    }, { ...env, DB: db });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      secretData: { fields: { secret: "recycle-bin-secret" }, notes: "deleted item" },
+    });
+    expect(sql).not.toContain("deleted_at IS NULL");
+  });
+
   it("normalises category leaves and derives the database engine on create", async () => {
     let insertValues: unknown[] = [];
     const db = {

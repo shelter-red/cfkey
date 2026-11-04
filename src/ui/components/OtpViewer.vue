@@ -8,6 +8,7 @@ const props = defineProps<{
   fields: Record<string, string>;
   hotpCode: string;
   hotpBusy: boolean;
+  readOnly: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -74,7 +75,7 @@ onUnmounted(() => { if (timer) window.clearInterval(timer); });
         <NFlex align="center" justify="space-between" :wrap="false">
           <NText depth="3">{{ config.mode === "totp" ? "当前验证码" : "HOTP 验证码" }}</NText>
           <NButton
-            v-if="config.mode === 'hotp'"
+            v-if="config.mode === 'hotp' && !readOnly"
             size="small"
             secondary
             :loading="hotpBusy"

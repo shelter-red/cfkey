@@ -469,7 +469,7 @@ app.patch("/api/items/:id/favorite", async (c) => {
 
 app.post("/api/items/:id/access", async (c) => {
   const row = await c.env.DB.prepare(
-    "SELECT id, type, ciphertext, encryption_iv, encryption_version FROM vault_item WHERE id = ? AND deleted_at IS NULL",
+    "SELECT id, type, ciphertext, encryption_iv, encryption_version FROM vault_item WHERE id = ?",
   ).bind(c.req.param("id")).first<VaultCipherRow>();
   if (!row) throw new Error("ITEM_NOT_FOUND");
   return c.json({ secretData: await readSecretData(c, row) });

@@ -180,8 +180,8 @@ async function loadItems(page = 1, cursor: string | null = pageCursors.value[pag
       selectedId.value = "";
     }
     const selectedItem = items.value.find((item) => item.id === selectedId.value);
-    if (selectedItem && !trashFilter.value) await loadSecretData(selectedItem);
-    else if (!selectedItem || trashFilter.value) clearSecretData();
+    if (selectedItem) await loadSecretData(selectedItem);
+    else clearSecretData();
   } catch (value) {
     if (value instanceof ApiError && value.status === 401) return logout();
     showError(value);
@@ -216,8 +216,7 @@ watch([query, categoryFilter, favoriteFilter, trashFilter], () => {
 
 function selectItem(item: VaultItem) {
   selectedId.value = item.id;
-  if (trashFilter.value) clearSecretData();
-  else void loadSecretData(item);
+  void loadSecretData(item);
 }
 
 function toggleSelection(id: string) {
