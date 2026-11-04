@@ -66,6 +66,8 @@ const secretLoading = ref(false);
 const secretError = ref("");
 const otpCode = ref("");
 const otpBusy = ref(false);
+const selectedItemIds = ref<string[]>([]);
+const batchBusy = ref(false);
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
 const emptyForm = (): FormState => ({
@@ -81,6 +83,8 @@ const formClassificationOptions = computed(() => createClassificationOptions(
 const formProviderOptions = computed(() => providerOptionsForCategory(form.category));
 
 const selected = computed(() => items.value.find((item) => item.id === selectedId.value) ?? null);
+const selectedItems = computed(() => items.value.filter((item) => selectedItemIds.value.includes(item.id)));
+const batchFavoriteTarget = computed(() => !selectedItems.value.length || !selectedItems.value.every((item) => item.favorite));
 const formTemplate = computed(() => TEMPLATE_BY_ID.get(form.type) ?? TEMPLATE_BY_ID.get("generic")!);
 const activeFilters = computed(() => Number(Boolean(categoryFilter.value)) + Number(favoriteFilter.value) + Number(trashFilter.value));
 const viewMode = computed<ViewMode>({
@@ -142,6 +146,7 @@ async function logout() {
   clearFormFields();
   items.value = [];
   selectedId.value = "";
+  selectedItemIds.value = [];
   session.value = readySession(false);
 }
 
@@ -156,6 +161,7 @@ function itemQuery(cursor?: string | null) {
 }
 
 function resetPagination() {
+  selectedItemIds.value = [];
   currentPage.value = 1;
   pageCursors.value = [null];
   nextCursor.value = null;
@@ -166,6 +172,7 @@ async function loadItems(page = 1, cursor: string | null = pageCursors.value[pag
   try {
     const result = await api<VaultItemPage>(itemQuery(cursor));
     items.value = result.items;
+    selectedItemIds.value = selectedItemIds.value.filter((id) => result.items.some((item) => item.id === id));
     currentPage.value = page;
     nextCursor.value = result.nextCursor;
     if (!items.value.some((item) => item.id === selectedId.value)) {
@@ -190,16 +197,19 @@ async function reloadFirstPage() {
 
 async function nextPage() {
   if (!nextCursor.value) return;
+  selectedItemIds.value = [];
   pageCursors.value[currentPage.value] = nextCursor.value;
   await loadItems(currentPage.value + 1, nextCursor.value);
 }
 
 async function previousPage() {
   if (currentPage.value <= 1) return;
+  selectedItemIds.value = [];
   await loadItems(currentPage.value - 1, pageCursors.value[currentPage.value - 2] ?? null);
 }
 
 watch([query, categoryFilter, favoriteFilter, trashFilter], () => {
+  selectedItemIds.value = [];
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => void reloadFirstPage(), 350);
 });
@@ -208,6 +218,72 @@ function selectItem(item: VaultItem) {
   selectedId.value = item.id;
   if (trashFilter.value) clearSecretData();
   else void loadSecretData(item);
+}
+
+function toggleSelection(id: string) {
+  selectedItemIds.value = selectedItemIds.value.includes(id)
+    ? selectedItemIds.value.filter((itemId) => itemId !== id)
+    : [...selectedItemIds.value, id];
+}
+
+function togglePageSelection() {
+  const pageIds = items.value.map((item) => item.id);
+  const allSelected = pageIds.length > 0 && pageIds.every((id) => selectedItemIds.value.includes(id));
+  selectedItemIds.value = allSelected
+    ? selectedItemIds.value.filter((id) => !pageIds.includes(id))
+    : [...new Set([...selectedItemIds.value, ...pageIds])];
+}
+
+async function executeBatch(action: "trash" | "restore" | "permanent" | "favorite") {
+  const ids = [...selectedItemIds.value];
+  if (!ids.length || batchBusy.value) return;
+  const favoriteTarget = batchFavoriteTarget.value;
+  batchBusy.value = true;
+  try {
+    const result = await api<{ affected: number }>("/api/items/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        action,
+        ids,
+        ...(action === "favorite" ? { favorite: favoriteTarget } : {}),
+      }),
+    });
+    if (selectedId.value && ids.includes(selectedId.value)) {
+      selectedId.value = "";
+      clearSecretData();
+    }
+    selectedItemIds.value = [];
+    const labels = {
+      trash: "已移入回收站",
+      restore: "已恢复",
+      permanent: "已永久删除",
+      favorite: favoriteTarget ? "已收藏" : "已取消收藏",
+    } as const;
+    announce(`${labels[action]} ${result.affected} 条密钥`);
+    await reloadFirstPage();
+  } catch (value) {
+    if (value instanceof ApiError && value.status === 401) return logout();
+    showError(value);
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+function batchItems(action: "trash" | "restore" | "permanent" | "favorite") {
+  const count = selectedItemIds.value.length;
+  if (!count) return;
+  if (action !== "trash" && action !== "permanent") {
+    void executeBatch(action);
+    return;
+  }
+  dialog.warning({
+    title: action === "permanent" ? "永久删除密钥" : "移入回收站",
+    content: action === "permanent" ? `确定永久删除选中的 ${count} 条密钥？删除后无法恢复。` : `确定将选中的 ${count} 条密钥移入回收站？`,
+    positiveText: action === "permanent" ? "永久删除" : "移入回收站",
+    negativeText: "取消",
+    positiveButtonProps: { type: "error" },
+    onPositiveClick: () => executeBatch(action),
+  });
 }
 
 function resetForm() { Object.assign(form, emptyForm()); }
@@ -516,9 +592,10 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
             :items="items" :selected-id="selectedId" :loading="loadingItems"
             :query="query" :active-filters="activeFilters" :category-filter="categoryFilter"
             :category-options="categoryFilterOptions" :view-mode="viewMode" :current-page="currentPage"
-            :next-cursor="nextCursor"
+            :next-cursor="nextCursor" :selected-ids="selectedItemIds" :batching="batchBusy"
             @update:category-filter="categoryFilter = $event" @update:view-mode="viewMode = $event"
-            @select="selectItem" @create="openCreate" @previous="previousPage" @next="nextPage"
+            @select="selectItem" @toggle-selection="toggleSelection" @toggle-page-selection="togglePageSelection"
+            @batch="batchItems" @create="openCreate" @previous="previousPage" @next="nextPage"
           />
           <VaultDetailPane
             :selected="selected" :trash="trashFilter" :secret-data="secretData"

@@ -272,6 +272,63 @@ describe("stateless authentication", () => {
   });
 });
 
+describe("batch item operations", () => {
+  async function session() {
+    return createSignedToken(env.SESSION_SECRET, 60);
+  }
+
+  it("requires a session", async () => {
+    const response = await app.request(url("/api/items/batch"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "trash", ids: ["item-1"] }),
+    }, env);
+    expect(response.status).toBe(401);
+  });
+
+  it("deduplicates ids and performs one state-aware batch update", async () => {
+    let sql = "";
+    let values: unknown[] = [];
+    const statement = {
+      bind: (...args: unknown[]) => { values = args; return statement; },
+      run: async () => ({ success: true, meta: { changes: 2 } }),
+    };
+    const db = {
+      prepare(query: string) { sql = query; return statement; },
+    } as unknown as D1Database;
+    const response = await app.request(url("/api/items/batch"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${await session()}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "trash", ids: ["item-1", "item-1", "item-2"] }),
+    }, { ...env, DB: db });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ affected: 2 });
+    expect(sql).toContain("UPDATE vault_item SET deleted_at = ?");
+    expect(sql).toContain("deleted_at IS NULL");
+    expect(values.slice(-2)).toEqual(["item-1", "item-2"]);
+  });
+
+  it("validates batch actions and limits", async () => {
+    const token = await session();
+    const invalid = await app.request(url("/api/items/batch"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "permanent", ids: [] }),
+    }, env);
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ code: "BATCH_IDS_INVALID" });
+
+    const tooMany = await app.request(url("/api/items/batch"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "restore", ids: Array.from({ length: 101 }, (_, index) => `item-${index}`) }),
+    }, env);
+    expect(tooMany.status).toBe(400);
+    expect(await tooMany.json()).toMatchObject({ code: "BATCH_TOO_MANY_IDS" });
+  });
+});
+
 describe("encrypted backup endpoints", () => {
   const secret = env.VAULT_MASTER_SECRET;
 

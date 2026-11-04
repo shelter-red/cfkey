@@ -164,9 +164,16 @@ function errorResponse(error: unknown, c: Context<Bindings>) {
     OTP_DIGITS_INVALID: ["验证码位数只能是 6 或 8", 400],
     OTP_PERIOD_INVALID: ["验证码周期无效", 400],
     OTP_COUNTER_INVALID: ["HOTP 计数器无效", 400],
+    OTP_RECOVERY_CODE_TOO_LONG: ["单条备用码不能超过 128 个字符", 400],
+    OTP_RECOVERY_CODE_COUNT_INVALID: ["备用码最多保存 100 条", 400],
+    OTP_RECOVERY_CODES_TOO_LARGE: ["备用码内容不能超过 8KB", 413],
     OTP_TYPE_REQUIRED: ["只有两步验证条目支持生成验证码", 400],
     OTP_HOTP_REQUIRED: ["只有 HOTP 条目支持生成下一码", 400],
     OTP_COUNTER_CONFLICT: ["HOTP 计数器已被更新，请重新生成", 409],
+    BATCH_ACTION_INVALID: ["批量操作无效", 400],
+    BATCH_IDS_INVALID: ["请选择要操作的密钥", 400],
+    BATCH_TOO_MANY_IDS: ["单次最多操作 100 条密钥", 400],
+    BATCH_FAVORITE_REQUIRED: ["批量收藏操作缺少目标状态", 400],
     ITEM_NOT_FOUND: ["密钥不存在", 404],
     ITEM_NOT_DELETED: ["只能永久删除回收站中的密钥", 409],
     VAULT_DECRYPT_FAILED: ["密钥解密失败，请检查部署主密钥", 500],
@@ -412,6 +419,44 @@ app.put("/api/items/:id", async (c) => {
   ).run();
   if (result.meta.changes === 0) throw new Error("ITEM_NOT_FOUND");
   return c.json({ ok: true });
+});
+
+app.post("/api/items/batch", async (c) => {
+  const payload = await c.req.json<{ action?: unknown; ids?: unknown; favorite?: unknown }>()
+    .catch(() => ({}) as { action?: unknown; ids?: unknown; favorite?: unknown });
+  const action = payload.action;
+  if (action !== "trash" && action !== "restore" && action !== "permanent" && action !== "favorite") {
+    throw new Error("BATCH_ACTION_INVALID");
+  }
+  if (!Array.isArray(payload.ids)) throw new Error("BATCH_IDS_INVALID");
+  if (!payload.ids.every((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 80)) {
+    throw new Error("BATCH_IDS_INVALID");
+  }
+  const ids = [...new Set(payload.ids)];
+  if (ids.length === 0) throw new Error("BATCH_IDS_INVALID");
+  if (ids.length > 100) throw new Error("BATCH_TOO_MANY_IDS");
+  if (action === "favorite" && typeof payload.favorite !== "boolean") throw new Error("BATCH_FAVORITE_REQUIRED");
+
+  const placeholders = ids.map(() => "?").join(", ");
+  const now = Date.now();
+  let statement: D1PreparedStatement;
+  if (action === "trash") {
+    statement = c.env.DB.prepare(
+      `UPDATE vault_item SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL AND id IN (${placeholders})`,
+    ).bind(now, now, ...ids);
+  } else if (action === "restore") {
+    statement = c.env.DB.prepare(
+      `UPDATE vault_item SET deleted_at = NULL, updated_at = ? WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`,
+    ).bind(now, ...ids);
+  } else if (action === "permanent") {
+    statement = c.env.DB.prepare(`DELETE FROM vault_item WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`).bind(...ids);
+  } else {
+    statement = c.env.DB.prepare(
+      `UPDATE vault_item SET favorite = ? WHERE deleted_at IS NULL AND id IN (${placeholders})`,
+    ).bind(payload.favorite === true ? 1 : 0, ...ids);
+  }
+  const result = await statement.run();
+  return c.json({ affected: result.meta.changes ?? 0 });
 });
 
 app.patch("/api/items/:id/favorite", async (c) => {

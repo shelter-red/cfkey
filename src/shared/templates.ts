@@ -42,7 +42,7 @@ export const SECRET_TEMPLATES: SecretTemplate[] = [
   {
     id: "two-factor",
     name: "两步验证",
-    description: "TOTP / HOTP 验证密钥和备用码",
+    description: "TOTP / HOTP 验证密钥和可选备用码",
     fields: [
       { id: "mode", label: "验证方式", kind: "text", required: true, options: OTP_MODE_OPTIONS },
       { id: "issuer", label: "发行方", kind: "text", copyable: true },
@@ -52,7 +52,7 @@ export const SECRET_TEMPLATES: SecretTemplate[] = [
       { id: "digits", label: "验证码位数", kind: "text", required: true, options: OTP_DIGITS_OPTIONS },
       { id: "period", label: "周期（秒）", kind: "number", required: true, copyable: true, visibleWhen: { fieldId: "mode", value: "totp" } },
       { id: "counter", label: "计数器", kind: "number", required: true, copyable: true, visibleWhen: { fieldId: "mode", value: "hotp" } },
-      { id: "recoveryCodes", label: "备用码", kind: "textarea", sensitive: true, copyable: true, placeholder: "每行填写一个备用码" },
+      { id: "recoveryCodes", label: "备用码（可选）", kind: "textarea", sensitive: true, copyable: true, placeholder: "每行填写一个备用码" },
     ],
   },
   {

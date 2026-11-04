@@ -10,7 +10,14 @@ import type { SecretFieldDefinition, SecretTemplate } from "@shared/types";
 import type { FormState, SelectOption } from "../types";
 import MnemonicField from "./MnemonicField.vue";
 import { computed, ref } from "vue";
-import { parseOtpAuthUri } from "@shared/otp";
+import {
+  getRecoveryCodeStats,
+  OTP_RECOVERY_CODE_MAX_COUNT,
+  OTP_RECOVERY_CODE_MAX_LENGTH,
+  OTP_RECOVERY_CODES_MAX_BYTES,
+  parseOtpAuthUri,
+} from "@shared/otp";
+import { decodeOtpQrImage } from "../qr";
 
 const props = defineProps<{
   show: boolean;
@@ -36,6 +43,19 @@ const MAX_IMPORTED_FIELD_BYTES = 60 * 1024;
 const attempted = ref(false);
 const otpUri = ref("");
 const otpUriError = ref("");
+const otpQrReading = ref(false);
+const recoveryCodeStats = computed(() => {
+  const raw = props.form.fields.recoveryCodes ?? "";
+  const stats = getRecoveryCodeStats(raw);
+  const error = stats.error === "OTP_RECOVERY_CODE_TOO_LONG"
+    ? `单条备用码不能超过 ${OTP_RECOVERY_CODE_MAX_LENGTH} 个字符`
+    : stats.error === "OTP_RECOVERY_CODE_COUNT_INVALID"
+      ? `备用码最多保存 ${OTP_RECOVERY_CODE_MAX_COUNT} 条`
+      : stats.error === "OTP_RECOVERY_CODES_TOO_LARGE"
+        ? "备用码内容不能超过 8KB"
+        : "";
+  return { ...stats, error };
+});
 const visibleFields = computed(() => props.template.fields.filter((field) => {
   if (field.hidden) return false;
   return !field.visibleWhen || props.form.fields[field.visibleWhen.fieldId] === field.visibleWhen.value;
@@ -59,13 +79,24 @@ function setCategory(value: string | number | null): void {
 }
 
 function fieldError(field: SecretFieldDefinition): string | undefined {
+  if (field.id === "recoveryCodes" && recoveryCodeStats.value.error) return recoveryCodeStats.value.error;
   return attempted.value && field.required && !props.form.fields[field.id]?.trim()
     ? `请填写${field.label}`
     : undefined;
 }
 
+function fieldFeedback(field: SecretFieldDefinition): string | undefined {
+  const error = fieldError(field);
+  if (error) return error;
+  if (field.id === "recoveryCodes") {
+    return `外部服务生成的应急码，CFKey 仅安全保存和复制。每行一个，${recoveryCodeStats.value.count}/${OTP_RECOVERY_CODE_MAX_COUNT} 条，${recoveryCodeStats.value.bytes}/${OTP_RECOVERY_CODES_MAX_BYTES} 字节。`;
+  }
+  return undefined;
+}
+
 function submit() {
   attempted.value = true;
+  if (recoveryCodeStats.value.error) return;
   emit("save");
 }
 
@@ -74,6 +105,7 @@ function close(value: boolean) {
     attempted.value = false;
     otpUri.value = "";
     otpUriError.value = "";
+    otpQrReading.value = false;
   }
   emit("update:show", value);
 }
@@ -100,6 +132,44 @@ function parseOtpUri() {
       OTP_COUNTER_INVALID: "HOTP 地址缺少有效计数器",
     } as Record<string, string>)[code] ?? "otpauth 地址无法解析";
   }
+}
+
+function otpImportError(error: unknown): string {
+  const code = error instanceof Error ? error.message : "";
+  return ({
+    OTP_QR_IMAGE_INVALID: "请选择有效的图片文件",
+    OTP_QR_IMAGE_TOO_LARGE: "二维码图片不能超过 10MB",
+    OTP_QR_NOT_FOUND: "未识别到二维码",
+    OTP_URI_INVALID: "二维码中不是有效的 otpauth 地址",
+    OTP_MODE_INVALID: "二维码只支持 TOTP 或 HOTP 地址",
+    OTP_SECRET_INVALID: "二维码中的验证密钥无效",
+  } as Record<string, string>)[code] ?? "二维码无法解析";
+}
+
+async function importOtpQr(file: File): Promise<boolean> {
+  otpQrReading.value = true;
+  otpUriError.value = "";
+  try {
+    otpUri.value = await decodeOtpQrImage(file);
+    parseOtpUri();
+  } catch (error) {
+    otpUriError.value = otpImportError(error);
+  } finally {
+    otpQrReading.value = false;
+  }
+  return false;
+}
+
+function importOtpQrFile(fileInfo: UploadFileInfo): Promise<boolean> {
+  return fileInfo.file ? importOtpQr(fileInfo.file) : Promise.resolve(false);
+}
+
+function handleOtpPaste(event: ClipboardEvent): void {
+  const item = Array.from(event.clipboardData?.items ?? []).find((entry) => entry.type.startsWith("image/"));
+  const file = item?.getAsFile();
+  if (!file) return;
+  event.preventDefault();
+  void importOtpQr(file);
 }
 
 async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInfo): Promise<boolean> {
@@ -167,12 +237,19 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
         </NFlex>
       </NDivider>
 
-      <NFormItem v-if="form.type === 'two-factor'" label="导入 otpauth 地址" :feedback="otpUriError || '粘贴验证器应用提供的 otpauth:// 地址，可自动填写下方字段。'" :validation-status="otpUriError ? 'error' : undefined">
+      <NFormItem v-if="form.type === 'two-factor'" label="导入 otpauth 地址" :feedback="otpUriError || '可粘贴 otpauth:// 地址，或粘贴、上传二维码图片。'" :validation-status="otpUriError ? 'error' : undefined">
         <NFlex vertical :size="8" class="otp-import-field">
-          <NInput v-model:value="otpUri" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" placeholder="otpauth://totp/... 或 otpauth://hotp/..." @blur="parseOtpUri" />
-          <NButton size="small" secondary :disabled="!otpUri.trim()" @click="parseOtpUri">
-            <template #icon><NIcon><Link /></NIcon></template>解析地址
-          </NButton>
+          <NInput v-model:value="otpUri" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" placeholder="otpauth://totp/... 或 otpauth://hotp/..." @blur="parseOtpUri" @paste="handleOtpPaste" />
+          <NFlex :wrap="true" :size="8">
+            <NButton size="small" secondary :disabled="!otpUri.trim() || otpQrReading" @click="parseOtpUri">
+              <template #icon><NIcon><Link /></NIcon></template>解析地址
+            </NButton>
+            <NUpload :show-file-list="false" :default-upload="false" accept="image/*" :max="1" @before-upload="({ file }) => importOtpQrFile(file)">
+              <NButton size="small" secondary :loading="otpQrReading" :disabled="otpQrReading">
+                <template #icon><NIcon><Upload /></NIcon></template>上传二维码
+              </NButton>
+            </NUpload>
+          </NFlex>
         </NFlex>
       </NFormItem>
 
@@ -183,7 +260,7 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
           :label="field.label"
           :required="field.required"
           :validation-status="fieldError(field) ? 'error' : undefined"
-          :feedback="fieldError(field)"
+          :feedback="fieldFeedback(field)"
         >
           <NFlex class="field-editor" vertical :size="8">
             <MnemonicField
@@ -208,6 +285,7 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
               :show-password-on="field.kind === 'password' ? 'click' : undefined"
               :input-props="field.kind === 'url' ? { type: 'url', inputmode: 'url' } : field.kind === 'number' ? { type: 'number', inputmode: 'decimal' } : undefined"
               :placeholder="field.placeholder"
+              :maxlength="field.id === 'recoveryCodes' ? OTP_RECOVERY_CODES_MAX_BYTES : undefined"
               :autosize="field.kind === 'textarea' ? { minRows: 4, maxRows: 12 } : false"
               @change="form.type === 'database' && field.id === 'connectionString' ? emit('connectionChange') : undefined"
             />

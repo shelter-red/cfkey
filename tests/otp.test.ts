@@ -49,4 +49,17 @@ describe("OTP algorithms", () => {
     expect(() => normalizeOtpFields({ mode: "hotp", secret, counter: "-1" })).toThrow("OTP_COUNTER_INVALID");
     expect(() => parseOtpAuthUri(`otpauth://hotp/site/user?secret=${secret}`)).toThrow("OTP_COUNTER_INVALID");
   });
+
+  it("normalizes optional recovery codes without imposing a minimum length", () => {
+    expect(normalizeOtpFields({ mode: "totp", secret, recoveryCodes: " 1 \n\n A-2 " }).recoveryCodes).toBe("1\nA-2");
+  });
+
+  it("rejects recovery code count, line length and total size over the limits", () => {
+    expect(() => normalizeOtpFields({ mode: "totp", secret, recoveryCodes: Array.from({ length: 101 }, () => "1").join("\n") }))
+      .toThrow("OTP_RECOVERY_CODE_COUNT_INVALID");
+    expect(() => normalizeOtpFields({ mode: "totp", secret, recoveryCodes: "a".repeat(129) }))
+      .toThrow("OTP_RECOVERY_CODE_TOO_LONG");
+    expect(() => normalizeOtpFields({ mode: "totp", secret, recoveryCodes: Array.from({ length: 100 }, () => "1".repeat(82)).join("\n") }))
+      .toThrow("OTP_RECOVERY_CODES_TOO_LARGE");
+  });
 });

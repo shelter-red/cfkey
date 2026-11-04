@@ -15,6 +15,17 @@ export type OtpFields = {
   recoveryCodes: string;
 };
 
+export const OTP_RECOVERY_CODE_MAX_LENGTH = 128;
+export const OTP_RECOVERY_CODE_MAX_COUNT = 100;
+export const OTP_RECOVERY_CODES_MAX_BYTES = 8 * 1024;
+
+export type RecoveryCodeStats = {
+  normalized: string;
+  count: number;
+  bytes: number;
+  error?: "OTP_RECOVERY_CODE_COUNT_INVALID" | "OTP_RECOVERY_CODE_TOO_LONG" | "OTP_RECOVERY_CODES_TOO_LARGE";
+};
+
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 function cryptoHash(algorithm: OtpAlgorithm): "SHA-1" | "SHA-256" | "SHA-512" {
@@ -47,6 +58,26 @@ export function base32ToBytes(value: string): Uint8Array {
   return new Uint8Array(output);
 }
 
+export function getRecoveryCodeStats(value: string): RecoveryCodeStats {
+  const codes = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const normalized = codes.join("\n");
+  const bytes = new TextEncoder().encode(normalized).byteLength;
+  const error = codes.length > OTP_RECOVERY_CODE_MAX_COUNT
+    ? "OTP_RECOVERY_CODE_COUNT_INVALID"
+    : codes.some((code) => Array.from(code).length > OTP_RECOVERY_CODE_MAX_LENGTH)
+      ? "OTP_RECOVERY_CODE_TOO_LONG"
+      : bytes > OTP_RECOVERY_CODES_MAX_BYTES
+        ? "OTP_RECOVERY_CODES_TOO_LARGE"
+        : undefined;
+  return { normalized, count: codes.length, bytes, error };
+}
+
+export function normalizeRecoveryCodes(value: string): string {
+  const stats = getRecoveryCodeStats(value);
+  if (stats.error) throw new Error(stats.error);
+  return stats.normalized;
+}
+
 export function normalizeOtpFields(fields: Record<string, string>): OtpFields {
   const mode = field(fields, "mode").toLowerCase() || "totp";
   if (mode !== "totp" && mode !== "hotp") throw new Error("OTP_MODE_INVALID");
@@ -69,9 +100,7 @@ export function normalizeOtpFields(fields: Record<string, string>): OtpFields {
     digits,
     period,
     counter,
-    recoveryCodes: typeof fields.recoveryCodes === "string"
-      ? fields.recoveryCodes.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join("\n")
-      : "",
+    recoveryCodes: typeof fields.recoveryCodes === "string" ? normalizeRecoveryCodes(fields.recoveryCodes) : "",
   };
 }
 
