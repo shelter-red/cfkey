@@ -108,4 +108,17 @@ describe("classification tree", () => {
     expect(databaseCategoryForEngine("mongodb")).toBe("database.mongodb");
     expect(databaseCategoryForEngine("custom-engine")).toBeUndefined();
   });
+  it("adds finance, telecom and mailbox-account leaves to the tree", () => {
+    expect(defaultCategoryForType("bank-card")).toBe("finance.bank-card");
+    expect(defaultCategoryForType("tonghuashun")).toBe("finance.tonghuashun");
+    expect(defaultCategoryForType("sim-card")).toBe("telecom.sim-card");
+    expect(defaultCategoryForType("email")).toBe("mail.account");
+    expect(categoryPath("finance.bank-card", "bank-card")).toBe("金融 / 银行卡");
+    expect(categoryPath("telecom.sim-card", "sim-card")).toBe("通信 / SIM 卡");
+    expect(categoryPath("mail.account", "email")).toBe("邮件与消息 / 邮箱账户");
+    expect(providerOptionsForCategory("finance.bank-card").map((item) => item.value)).toContain("工商银行");
+    expect(providerOptionsForCategory("telecom.sim-card").map((item) => item.value)).toContain("中国移动");
+    expect(providerOptionsForCategory("mail.account").map((item) => item.value)).toContain("QQ 邮箱");
+    expect(providerOptionsForCategory("finance.tonghuashun").map((item) => item.value)).toContain("华泰证券");
+  });
 });

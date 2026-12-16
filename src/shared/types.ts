@@ -32,6 +32,27 @@ export type VaultSecretData = {
   notes: string;
 };
 
+export type PrivacyMetadata = {
+  salt: string;
+  iterations: number;
+};
+
+export type PrivacyEnvelope = {
+  version: number;
+  salt: string;
+  iterations: number;
+  iv: string;
+  ciphertext: string;
+};
+
+export type PrivacyUpdate = {
+  enabled: boolean;
+  currentKey?: string;
+  key?: string;
+  salt?: string;
+  iterations?: number;
+};
+
 export type VaultItem = {
   id: string;
   name: string;
@@ -40,6 +61,7 @@ export type VaultItem = {
   category: string;
   tags: string[];
   favorite: boolean;
+  privacy: PrivacyMetadata | null;
   deletedAt: number | null;
   createdAt: number;
   updatedAt: number;
@@ -58,4 +80,5 @@ export type ItemInput = {
   tags?: string[];
   favorite?: boolean;
   secretData?: VaultSecretData;
+  privacy?: PrivacyUpdate;
 };

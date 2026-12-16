@@ -352,6 +352,33 @@ export const CLASSIFICATION_TREE: ClassificationGroup[] = [
           option("Slack"), option("Discord"), option("Telegram"), option("Bark"), option("ntfy"),
         ]),
       },
+      {
+        id: "mail.account",
+        label: "邮箱账户",
+        templateId: "email",
+        providers: withDefaultProviders([
+          option("Gmail"), option("Outlook", "Outlook"), option("Microsoft 365", "Microsoft 365"),
+          option("iCloud"), option("QQ 邮箱", "QQ 邮箱"), option("163 邮箱", "163 邮箱"),
+          option("126 邮箱", "126 邮箱"), option("新浪邮箱", "新浪邮箱"), option("阿里云邮箱", "阿里云邮箱"),
+          option("腾讯企业邮", "腾讯企业邮"), option("网易企业邮", "网易企业邮"), option("Foxmail"),
+          option("Yahoo"), option("Zoho"),
+        ]),
+      },
+    ],
+  },
+  {
+    id: "telecom",
+    label: "通信",
+    leaves: [
+      {
+        id: "telecom.sim-card",
+        label: "SIM 卡",
+        templateId: "sim-card",
+        providers: withDefaultProviders([
+          option("中国移动"), option("中国联通"), option("中国电信"), option("中国广电"),
+          option("虚拟运营商", "虚拟运营商"),
+        ]),
+      },
     ],
   },
   {
@@ -442,6 +469,36 @@ export const CLASSIFICATION_TREE: ClassificationGroup[] = [
     ],
   },
   {
+    id: "finance",
+    label: "金融",
+    leaves: [
+      {
+        id: "finance.bank-card",
+        label: "银行卡",
+        templateId: "bank-card",
+        providers: withDefaultProviders([
+          option("工商银行"), option("农业银行"), option("中国银行"), option("建设银行"),
+          option("交通银行"), option("邮储银行"), option("招商银行"), option("浦发银行"),
+          option("中信银行"), option("光大银行"), option("华夏银行"), option("民生银行"),
+          option("广发银行"), option("平安银行"), option("兴业银行"), option("浙商银行"),
+          option("渤海银行"), option("恒丰银行"), option("北京银行"), option("上海银行"),
+          option("宁波银行"), option("江苏银行"), option("南京银行"), option("杭州银行"),
+          option("农村商业银行", "农村商业银行"), option("农村信用社", "农村信用社"), option("外资银行"),
+        ]),
+      },
+      {
+        id: "finance.tonghuashun",
+        label: "同花顺",
+        templateId: "tonghuashun",
+        providers: withDefaultProviders([
+          option("同花顺"), option("华泰证券"), option("中信证券"), option("国泰海通"),
+          option("中国银河"), option("招商证券"), option("广发证券"), option("申万宏源"),
+          option("东方财富证券"), option("国信证券"), option("中信建投"), option("中金财富"),
+        ]),
+      },
+    ],
+  },
+  {
     id: "crypto",
     label: "加密资产",
     leaves: [
@@ -495,6 +552,10 @@ const DEFAULT_CATEGORY_BY_TYPE: Record<string, string> = {
   proxy: "server.proxy",
   mail: "mail.smtp",
   registry: "devops.registry",
+  "bank-card": "finance.bank-card",
+  tonghuashun: "finance.tonghuashun",
+  "sim-card": "telecom.sim-card",
+  email: "mail.account",
 };
 
 export function defaultCategoryForType(type: string): string {

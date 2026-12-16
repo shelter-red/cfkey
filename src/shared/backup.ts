@@ -1,11 +1,15 @@
-import { base64UrlToBytes, bytesToBase64Url } from "./base64-url";
-import type { VaultSecretData } from "./types";
+import { base64UrlToBytes, bytesToBase64Url, isBase64Url } from "./base64-url";
+import { derivePasswordKey, exportRawKey } from "./password-key";
+import type { PrivacyEnvelope, VaultSecretData } from "./types";
+
+export { isBase64Url } from "./base64-url";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export const BACKUP_FORMAT = "cfkey.backup";
-export const BACKUP_VERSION = 1;
+export const BACKUP_VERSION = 2;
+export const BACKUP_LEGACY_VERSION = 1;
 export const BACKUP_CIPHER = "AES-256-GCM";
 export const BACKUP_KDF_NAME = "PBKDF2-SHA256";
 export const BACKUP_AAD = "cfkey:backup:v1";
@@ -23,9 +27,11 @@ export type BackupKdf = {
   iterations: number;
 };
 
+export type BackupVersion = 1 | 2;
+
 export type BackupFile = {
   format: typeof BACKUP_FORMAT;
-  version: typeof BACKUP_VERSION;
+  version: BackupVersion;
   createdAt: number;
   kdf: BackupKdf;
   cipher: typeof BACKUP_CIPHER;
@@ -34,7 +40,7 @@ export type BackupFile = {
   ciphertext: string;
 };
 
-export type BackupItem = {
+type BackupItemMetadata = {
   id: string;
   name: string;
   type: string;
@@ -44,8 +50,12 @@ export type BackupItem = {
   favorite: boolean;
   createdAt: number;
   updatedAt: number;
-  secretData: VaultSecretData;
 };
+
+export type BackupItem = BackupItemMetadata & (
+  | { secretData: VaultSecretData; privacy?: never }
+  | { privacy: PrivacyEnvelope; secretData?: never }
+);
 
 export type BackupPayload = {
   items: BackupItem[];
@@ -53,26 +63,12 @@ export type BackupPayload = {
 
 export type ImportMode = "merge" | "overwrite";
 
-const BASE64_URL = /^[A-Za-z0-9_-]+$/;
-
-export function isBase64Url(value: string): boolean {
-  return value.length > 0 && BASE64_URL.test(value);
-}
-
 export async function deriveBackupKey(password: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {
-  const material = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: salt as BufferSource, iterations, hash: "SHA-256" },
-    material,
-    { name: "AES-GCM", length: BACKUP_KEY_BYTES * 8 },
-    true,
-    ["encrypt", "decrypt"],
-  );
+  return derivePasswordKey(password, salt, iterations, BACKUP_KEY_BYTES);
 }
 
 export async function exportBackupKey(key: CryptoKey): Promise<string> {
-  const raw = (await crypto.subtle.exportKey("raw", key)) as ArrayBuffer;
-  return bytesToBase64Url(new Uint8Array(raw));
+  return exportRawKey(key);
 }
 
 export async function importBackupKey(raw: string): Promise<CryptoKey> {
@@ -112,7 +108,10 @@ export async function decryptBackupPayload(key: CryptoKey, iv: string, ciphertex
 export function parseBackupFile(value: unknown): BackupFile {
   if (!value || typeof value !== "object") throw new Error("BACKUP_FILE_INVALID");
   const record = value as Record<string, unknown>;
-  if (record.format !== BACKUP_FORMAT || record.version !== BACKUP_VERSION) throw new Error("BACKUP_FILE_INVALID");
+  const version = record.version;
+  if (record.format !== BACKUP_FORMAT || (version !== 1 && version !== 2)) {
+    throw new Error("BACKUP_FILE_INVALID");
+  }
   if (record.cipher !== BACKUP_CIPHER) throw new Error("BACKUP_FILE_INVALID");
   const kdf = record.kdf;
   if (!kdf || typeof kdf !== "object") throw new Error("BACKUP_FILE_INVALID");
@@ -126,7 +125,7 @@ export function parseBackupFile(value: unknown): BackupFile {
   if (typeof record.ciphertext !== "string" || !isBase64Url(record.ciphertext)) throw new Error("BACKUP_FILE_INVALID");
   return {
     format: BACKUP_FORMAT,
-    version: BACKUP_VERSION,
+    version: version as BackupVersion,
     createdAt: typeof record.createdAt === "number" ? record.createdAt : 0,
     kdf: { name: BACKUP_KDF_NAME, salt: kdfRecord.salt, iterations },
     cipher: BACKUP_CIPHER,

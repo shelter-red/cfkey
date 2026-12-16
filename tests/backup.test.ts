@@ -46,6 +46,33 @@ describe("backup encryption", () => {
     expect(await decryptBackupPayload(key, artifact.iv, artifact.ciphertext)).toEqual(payload);
   });
 
+  it("round trips a protected item without embedding its plaintext", async () => {
+    const key = await keyFrom("backup password");
+    const privacy = {
+      version: 1,
+      salt: bytesToBase64Url(new Uint8Array(16).fill(4)),
+      iterations: BACKUP_MIN_ITERATIONS,
+      iv: bytesToBase64Url(new Uint8Array(12).fill(5)),
+      ciphertext: bytesToBase64Url(new Uint8Array(32).fill(6)),
+    };
+    const protectedPayload: BackupPayload = {
+      items: [{
+        id: "protected-1",
+        name: "Protected",
+        type: "bank-card",
+        provider: "工商银行",
+        category: "finance.bank-card",
+        tags: ["finance"],
+        favorite: true,
+        createdAt: 3,
+        updatedAt: 4,
+        privacy,
+      }],
+    };
+    const artifact = await encryptBackupPayload(key, protectedPayload);
+    expect(await decryptBackupPayload(key, artifact.iv, artifact.ciphertext)).toEqual(protectedPayload);
+  });
+
   it("reimports an exported worker key", async () => {
     const key = await keyFrom("shared password");
     const raw = await exportBackupKey(key);
@@ -95,7 +122,8 @@ describe("backup envelope", () => {
   it("rejects unexpected format, version, cipher and KDF fields", () => {
     const file = validFile();
     expect(() => parseBackupFile({ ...file, format: "other" })).toThrow("BACKUP_FILE_INVALID");
-    expect(() => parseBackupFile({ ...file, version: 2 })).toThrow("BACKUP_FILE_INVALID");
+    expect(parseBackupFile({ ...file, version: 1 }).version).toBe(1);
+    expect(() => parseBackupFile({ ...file, version: 3 })).toThrow("BACKUP_FILE_INVALID");
     expect(() => parseBackupFile({ ...file, cipher: "AES-128-GCM" })).toThrow("BACKUP_FILE_INVALID");
     expect(() => parseBackupFile({ ...file, kdf: { ...file.kdf, name: "scrypt" } })).toThrow("BACKUP_FILE_INVALID");
   });

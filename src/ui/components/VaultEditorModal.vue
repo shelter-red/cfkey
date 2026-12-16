@@ -60,6 +60,20 @@ const visibleFields = computed(() => props.template.fields.filter((field) => {
   if (field.hidden) return false;
   return !field.visibleWhen || props.form.fields[field.visibleWhen.fieldId] === field.visibleWhen.value;
 }));
+const privacyPasswordError = computed(() => {
+  if (!props.form.privacyEnabled) return "";
+  if (props.form.originalPrivacy) {
+    if (!props.form.privacyPassword && !props.form.privacyPasswordConfirm) return "";
+    if (!props.form.privacyPassword) return "请输入隐私密码";
+    return "";
+  }
+  return props.form.privacyPassword ? "" : "请输入隐私密码";
+});
+const privacyConfirmError = computed(() => {
+  if (!props.form.privacyEnabled || !props.form.privacyPassword) return "";
+  return props.form.privacyPassword === props.form.privacyPasswordConfirm ? "" : "两次输入的隐私密码不一致";
+});
+const privacyInvalid = computed(() => Boolean(privacyPasswordError.value || privacyConfirmError.value));
 
 /** Selects are advisory: an unlisted value is kept verbatim and an empty one becomes "". */
 function setFieldValue(fieldId: string, value: string | number | null): void {
@@ -96,7 +110,7 @@ function fieldFeedback(field: SecretFieldDefinition): string | undefined {
 
 function submit() {
   attempted.value = true;
-  if (recoveryCodeStats.value.error) return;
+  if (recoveryCodeStats.value.error || privacyInvalid.value) return;
   emit("save");
 }
 
@@ -312,6 +326,39 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
       <NFormItem label="备注">
         <NInput v-model:value="form.notes" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" />
       </NFormItem>
+
+      <NFlex class="privacy-section" vertical :size="8">
+        <NCheckbox v-model:checked="form.privacyEnabled">隐私保护</NCheckbox>
+        <NFlex v-if="form.privacyEnabled" class="privacy-form" vertical :size="4">
+          <NFormItem
+            :label="form.originalPrivacy ? '新隐私密码' : '隐私密码'"
+            :required="!form.originalPrivacy"
+            :validation-status="attempted && privacyPasswordError ? 'error' : undefined"
+            :feedback="attempted && privacyPasswordError ? privacyPasswordError : undefined"
+          >
+            <NInput
+              v-model:value="form.privacyPassword"
+              type="password"
+              show-password-on="click"
+              :placeholder="form.originalPrivacy ? '留空则保持不变' : undefined"
+              :input-props="{ autocomplete: 'new-password', spellcheck: false }"
+            />
+          </NFormItem>
+          <NFormItem
+            label="确认隐私密码"
+            :required="!form.originalPrivacy"
+            :validation-status="attempted && privacyConfirmError ? 'error' : undefined"
+            :feedback="attempted && privacyConfirmError ? privacyConfirmError : undefined"
+          >
+            <NInput
+              v-model:value="form.privacyPasswordConfirm"
+              type="password"
+              show-password-on="click"
+              :input-props="{ autocomplete: 'new-password', spellcheck: false }"
+            />
+          </NFormItem>
+        </NFlex>
+      </NFlex>
 
       <NFlex class="form-footer" align="center" justify="space-between" :wrap="false">
         <NCheckbox v-model:checked="form.favorite">收藏</NCheckbox>

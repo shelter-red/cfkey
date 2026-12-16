@@ -13,7 +13,10 @@ const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
 async function rowFor(fields: Record<string, string>): Promise<VaultCipherRow & { updated_at: number }> {
   const encrypted = await encryptSecretData(env.VAULT_MASTER_SECRET, "otp-1", "two-factor", { fields, notes: "" });
-  return { id: "otp-1", type: "two-factor", ciphertext: encrypted.ciphertext, encryption_iv: encrypted.iv, encryption_version: encrypted.version, updated_at: 1 };
+  return {
+    id: "otp-1", type: "two-factor", privacy_salt: null, privacy_iterations: null,
+    ciphertext: encrypted.ciphertext, encryption_iv: encrypted.iv, encryption_version: encrypted.version, updated_at: 1,
+  };
 }
 
 function database(row: VaultCipherRow & { updated_at: number }, changes = 1) {

@@ -1,5 +1,10 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const BASE64_URL = /^[A-Za-z0-9_-]+$/;
+
+export function isBase64Url(value: string): boolean {
+  return value.length > 0 && BASE64_URL.test(value);
+}
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let value = "";

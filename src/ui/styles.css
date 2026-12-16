@@ -126,6 +126,9 @@ button, input, textarea { letter-spacing: 0; }
 .editor-form { width: 100%; }
 .field-stack { width: 100%; }
 .field-editor { width: 100%; }
+.privacy-section { width: 100%; margin-top: 8px; }
+.privacy-form { width: 100%; }
+.privacy-lock { width: min(420px, 100%); }
 .form-footer { margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
 .otp-import-field { width: 100%; }
 .otp-code-panel { padding: 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); }

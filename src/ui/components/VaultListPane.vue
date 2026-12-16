@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ChevronLeft, ChevronRight, RotateCcw, Star, StarOff, Trash2 } from "@lucide/vue";
+import { ChevronLeft, ChevronRight, Lock, RotateCcw, Star, StarOff, Trash2 } from "@lucide/vue";
 import {
   NButton, NCheckbox, NEmpty, NFlex, NIcon, NLayoutSider, NList, NListItem,
   NScrollbar, NSelect, NSpin, NTab, NTabs, NTag, NText, NThing,
@@ -138,6 +138,7 @@ const favoriteTarget = computed(() => !pageSelection.value.length || !pageSelect
             <template #header>
               <NFlex class="item-title" align="center" :size="7" :wrap="false">
                 <NText>{{ item.name }}</NText>
+                <NIcon v-if="item.privacy" title="隐私保护" aria-label="隐私保护"><Lock /></NIcon>
                 <NIcon v-if="item.favorite" color="#b68221"><Star /></NIcon>
               </NFlex>
             </template>

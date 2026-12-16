@@ -17,6 +17,10 @@ export type FormState = {
   favorite: boolean;
   fields: Record<string, string>;
   notes: string;
+  privacyEnabled: boolean;
+  originalPrivacy: boolean;
+  privacyPassword: string;
+  privacyPasswordConfirm: string;
 };
 
 export type SelectOption = { label: string; value: string };

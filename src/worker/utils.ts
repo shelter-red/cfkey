@@ -42,6 +42,9 @@ export function toVaultItem(row: VaultItemListRow): VaultItem {
     category: row.category,
     tags: parseTags(row.tags_json),
     favorite: Boolean(row.favorite),
+    privacy: row.privacy_salt && typeof row.privacy_iterations === "number"
+      ? { salt: row.privacy_salt, iterations: row.privacy_iterations }
+      : null,
     deletedAt: row.deleted_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
