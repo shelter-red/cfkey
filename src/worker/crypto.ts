@@ -52,7 +52,17 @@ async function deriveVaultKey(secret: string): Promise<CryptoKey> {
 }
 
 function aad(purpose: string, itemId: string, itemType: string, version = 1): Uint8Array {
+  if (purpose === "item") {
+    return encoder.encode(`cfkey:item:${version}:${itemId}:${itemType}`);
+  }
   return encoder.encode(`cfkey:${purpose}:v${version}:${itemId}:${itemType}`);
+}
+
+function itemAadVariants(itemId: string, itemType: string, version = 1): Uint8Array[] {
+  return [
+    aad("item", itemId, itemType, version),
+    encoder.encode(`cfkey:item:v${version}:${itemId}:${itemType}`),
+  ];
 }
 
 async function encryptWithAad(secret: string, additionalData: Uint8Array, plaintext: Uint8Array): Promise<{ ciphertext: string; iv: string; version: number }> {
@@ -103,13 +113,28 @@ export async function decryptSecretData(
   ciphertext: string,
   iv: string,
   version = 1,
-): Promise<{ data: VaultSecretData; secretIndex: number }> {
-  const result = await decryptWithAad(secrets, aad("item", itemId, itemType, version), ciphertext, iv);
-  try {
-    return { data: JSON.parse(decoder.decode(result.plaintext)) as VaultSecretData, secretIndex: result.secretIndex };
-  } catch {
-    throw new Error("VAULT_DECRYPT_FAILED");
+): Promise<{ data: VaultSecretData; secretIndex: number; needsRewrap: boolean }> {
+  const variants = itemAadVariants(itemId, itemType, version);
+  for (let variantIndex = 0; variantIndex < variants.length; variantIndex += 1) {
+    try {
+      const result = await decryptWithAad(secrets, variants[variantIndex], ciphertext, iv);
+      try {
+        return {
+          data: JSON.parse(decoder.decode(result.plaintext)) as VaultSecretData,
+          secretIndex: result.secretIndex,
+          // Ciphertext written during the v-prefixed AAD regression is read with
+          // the compatibility AAD. The caller can re-encrypt it with the
+          // original format again.
+          needsRewrap: variantIndex > 0,
+        };
+      } catch {
+        // Try the other AAD variant before reporting a decryption failure.
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "VAULT_DECRYPT_FAILED") throw error;
+    }
   }
+  throw new Error("VAULT_DECRYPT_FAILED");
 }
 
 export async function encryptPrivacyEnvelope(

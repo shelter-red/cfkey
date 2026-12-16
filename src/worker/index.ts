@@ -276,7 +276,7 @@ async function readSecretData(
   const privacy = rowPrivacy(row);
   if (!privacy) {
     const decrypted = await decryptSecretData(secrets, row.id, row.type, row.ciphertext, row.encryption_iv, row.encryption_version);
-    if (rotate && decrypted.secretIndex > 0) {
+    if (rotate && (decrypted.needsRewrap || decrypted.secretIndex > 0)) {
       const rotated = await encryptSecretData(c.env.VAULT_MASTER_SECRET, row.id, row.type, decrypted.data);
       c.executionCtx.waitUntil(c.env.DB.prepare(
         "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ?",
