@@ -1,4 +1,7 @@
 import { Hono, type Context, type Next } from "hono";
+import { Directory, Locked, commit, folderId, revision } from './groups';
+import { batch, groupedWrite, listing, unpack, type Inner, type ItemRow, type VaultRequest } from './group-items';
+import { exportGroups, planGroupImport, validateGroups } from './group-backup';
 import {
   BACKUP_KDF_ITERATIONS,
   BACKUP_MAX_BYTES,
@@ -10,7 +13,7 @@ import {
   decryptBackupPayload,
   encryptBackupPayload,
   importBackupKey,
-  isBase64Url,
+  isValidBackupSalt,
   parseBackupFile,
   validateBackupPayload,
   type BackupItem,
@@ -159,7 +162,7 @@ function validSecretData(value: unknown): value is VaultSecretData {
   );
 }
 
-function validateInput(payload: ItemInput, requireSecret: boolean) {
+function validateInput(payload: ItemInput, requireSecret: boolean, restoring = false) {
   const name = normalizeText(payload.name, 160);
   const type = normalizeText(payload.type, 40);
   if (!name) throw new Error("ITEM_NAME_REQUIRED");
@@ -176,7 +179,8 @@ function validateInput(payload: ItemInput, requireSecret: boolean) {
   if (payload.secretData && (!validSecret || jsonSize(payload.secretData) > MAX_SECRET_BYTES)) {
     throw new Error("ITEM_SECRET_TOO_LARGE");
   }
-  if (validSecret) {
+  // Historical backups may predate a template's required fields.
+  if (validSecret && !restoring) {
     const missingRequired = TEMPLATE_BY_ID.get(type)?.fields.some((field) => {
       if (!field.required || field.hidden) return false;
       if (field.visibleWhen && payload.secretData!.fields[field.visibleWhen.fieldId] !== field.visibleWhen.value) return false;
@@ -206,6 +210,11 @@ function validateInput(payload: ItemInput, requireSecret: boolean) {
 function errorResponse(error: unknown, c: Context<Bindings>) {
   const code = error instanceof Error ? error.message : "UNKNOWN_ERROR";
   const known: Record<string, [string, 400 | 403 | 404 | 409 | 413 | 429 | 500 | 503]> = {
+    GROUP_LOCKED: ['请输入分组密码', 403],
+    GROUP_PASSWORD_INVALID: ['分组密码错误', 403],
+    GROUP_INVALID: ['分组名称或目标位置无效', 400],
+    VAULT_CHANGED: ['密钥库已更新，请刷新后重试', 409],
+    BACKUP_GROUP_CONFLICT: ['已有分组或组内密钥与备份冲突，请选择合并新建', 409],
     ITEM_NAME_REQUIRED: ["请输入名称", 400],
     ITEM_TYPE_INVALID: ["密钥类型无效", 400],
     ITEM_CATEGORY_INVALID: ["分类与密钥类型不匹配", 400],
@@ -249,10 +258,10 @@ function errorResponse(error: unknown, c: Context<Bindings>) {
     const detail = code === "CONFIGURATION_INCOMPLETE"
       ? { required: [...REQUIRED_SECRET_NAMES], missing: configuration(c.env).missing }
       : {};
-    return c.json({ code, message: descriptor[0], ...detail }, descriptor[1]);
+    return c.json({ code, message: descriptor[0], ...detail, ...(error instanceof Locked ? { group: error.group } : {}) }, descriptor[1]);
   }
   const errorId = `ERR-${crypto.randomUUID().slice(0, 8)}`;
-  console.error("CFKey request failed", { errorId, code, method: c.req.method, path: c.req.path });
+  console.error("CFKey request failed", { errorId, method: c.req.method, path: c.req.routePath });
   return c.json({ code: "INTERNAL_ERROR", message: `服务暂时不可用（${errorId}）`, errorId }, 500);
 }
 
@@ -287,8 +296,8 @@ async function readSecretData(
     if (rotate && (decrypted.needsRewrap || decrypted.secretIndex > 0)) {
       const rotated = await encryptSecretData(c.env.VAULT_MASTER_SECRET, row.id, row.type, decrypted.data);
       c.executionCtx.waitUntil(c.env.DB.prepare(
-        "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ?",
-      ).bind(rotated.ciphertext, rotated.iv, rotated.version, row.id).run());
+        "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ? AND group_id IS NULL AND ciphertext = ?",
+      ).bind(rotated.ciphertext, rotated.iv, rotated.version, row.id, row.ciphertext).run());
     }
     return decrypted.data;
   }
@@ -305,8 +314,8 @@ async function readSecretData(
   if (rotate && unwrapped.secretIndex > 0) {
     const rotated = await encryptPrivacyEnvelope(c.env.VAULT_MASTER_SECRET, row.id, row.type, unwrapped.envelope);
     c.executionCtx.waitUntil(c.env.DB.prepare(
-      "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ?",
-    ).bind(rotated.ciphertext, rotated.iv, rotated.version, row.id).run());
+      "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ? AND group_id IS NULL AND ciphertext = ?",
+    ).bind(rotated.ciphertext, rotated.iv, rotated.version, row.id, row.ciphertext).run());
   }
   return data;
 }
@@ -320,12 +329,6 @@ async function readPrivacyEnvelopeForExport(c: Context<Bindings>, row: VaultCiph
   );
   if (unwrapped.envelope.salt !== privacy.salt || unwrapped.envelope.iterations !== privacy.iterations) {
     throw new Error("PRIVACY_DATA_INVALID");
-  }
-  if (unwrapped.secretIndex > 0) {
-    const rotated = await encryptPrivacyEnvelope(c.env.VAULT_MASTER_SECRET, row.id, row.type, unwrapped.envelope);
-    c.executionCtx.waitUntil(c.env.DB.prepare(
-      "UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ? WHERE id = ?",
-    ).bind(rotated.ciphertext, rotated.iv, rotated.version, row.id).run());
   }
   return unwrapped.envelope;
 }
@@ -462,15 +465,15 @@ function assertImportable(payload: BackupPayload, version: BackupVersion): void 
   }
 }
 
-async function insertStored(
+function insertStored(
   c: Context<Bindings>,
   input: ValidatedInput,
   id: string,
   createdAt: number,
   updatedAt: number,
   content: StoredContent,
-): Promise<void> {
-  await c.env.DB.prepare(
+): D1PreparedStatement {
+  return c.env.DB.prepare(
     `INSERT INTO vault_item (
       id, name, name_normalized, type, provider, provider_normalized, category,
       tags_json, favorite, ciphertext, encryption_iv, encryption_version, created_at, updated_at,
@@ -481,36 +484,30 @@ async function insertStored(
     input.category, JSON.stringify(input.tags), input.favorite ? 1 : 0,
     content.ciphertext, content.encryptionIv, content.encryptionVersion, createdAt, updatedAt,
     content.privacySalt, content.privacyIterations,
-  ).run();
+  );
 }
 
-async function overwriteStored(
+function overwriteStored(
   c: Context<Bindings>,
   input: ValidatedInput,
   id: string,
   updatedAt: number,
   content: StoredContent,
-): Promise<void> {
-  await c.env.DB.prepare(
+): D1PreparedStatement {
+  return c.env.DB.prepare(
     `UPDATE vault_item SET name = ?, name_normalized = ?, type = ?, provider = ?, provider_normalized = ?,
      category = ?, tags_json = ?, favorite = ?, ciphertext = ?, encryption_iv = ?,
-     encryption_version = ?, updated_at = ?, privacy_salt = ?, privacy_iterations = ? WHERE id = ?`,
+     encryption_version = ?, updated_at = ?, privacy_salt = ?, privacy_iterations = ? WHERE id = ? AND group_id IS NULL`,
   ).bind(
     input.name, searchable(input.name), input.type, input.provider, searchable(input.provider),
     input.category, JSON.stringify(input.tags), input.favorite ? 1 : 0,
     content.ciphertext, content.encryptionIv, content.encryptionVersion, updatedAt,
     content.privacySalt, content.privacyIterations, id,
-  ).run();
+  );
 }
 
-async function insertItem(c: Context<Bindings>, input: ValidatedInput, id: string, createdAt: number, updatedAt: number): Promise<void> {
-  const content = await encryptContent(c, id, input.type, input.secretData!, null);
-  await insertStored(c, input, id, createdAt, updatedAt, content);
-}
-
-async function overwriteItem(c: Context<Bindings>, input: ValidatedInput, id: string, updatedAt: number): Promise<void> {
-  const content = await encryptContent(c, id, input.type, input.secretData!, null);
-  await overwriteStored(c, input, id, updatedAt, content);
+function countItems(payload: BackupPayload) {
+  return payload.items.length + (payload.groupedItems?.length ?? 0);
 }
 
 async function readBackupPayload(
@@ -519,8 +516,10 @@ async function readBackupPayload(
 ): Promise<{ key: CryptoKey; payload: BackupPayload; version: BackupVersion }> {
   const key = await backupKey(typeof body.key === "string" ? body.key : "");
   const file = parseBackupFile(body.file);
-  const payload = validateBackupPayload(await decryptBackupPayload(key, file.iv, file.ciphertext));
+  const payload = validateBackupPayload(await decryptBackupPayload(key, file.iv, file.ciphertext, file.version), file.version);
+  if (file.version === 3 && countItems(payload) !== file.itemCount) throw new Error('BACKUP_PAYLOAD_INVALID');
   assertImportable(payload, file.version);
+  validateGroups(payload);
   return { key, payload, version: file.version };
 }
 
@@ -590,6 +589,69 @@ app.use("/api/export", requireSession);
 app.use("/api/import/preview", requireSession);
 app.use("/api/import", requireSession);
 
+app.use('/api/groups', requireSession);
+app.use('/api/groups/*', requireSession);
+app.use('/api/vault/*', requireSession);
+
+function directory(c: Context<Bindings>, body: VaultRequest, expected?: number) {
+  if (expected !== undefined && body.revision !== undefined && body.revision !== expected) throw new Error('VAULT_CHANGED');
+  return Directory.load(c.env, body.keys, {
+    check: id => assertPrivacyNotBlocked(c, `group:${id}`),
+    fail: id => recordPrivacyFailure(c, `group:${id}`),
+    clear: id => clearPrivacyFailures(c, `group:${id}`),
+  }, expected ?? body.revision);
+}
+
+app.post('/api/vault/list', async c => {
+  const body = await c.req.json<VaultRequest>();
+  return c.json(await listing(await directory(c, body), body));
+});
+app.post('/api/groups', async c => {
+  const body = await c.req.json<VaultRequest & { parentId?: string | null; name: string; privacy?: PrivacyUpdate }>();
+  const dir = await directory(c, body);
+  return c.json({ id: await dir.create(folderId(body.parentId), body.name, body.privacy) }, 201);
+});
+app.post('/api/groups/:id', async c => {
+  const body = await c.req.json<VaultRequest & { name?: string; privacy?: PrivacyUpdate }>();
+  const dir = await directory(c, body);
+  await commit(c.env.DB, dir.snapshot, [await dir.change(c.req.param('id'), body.name, body.privacy)]);
+  return c.json({ ok: true });
+});
+app.post('/api/vault/batch', async c => {
+  const body = await c.req.json<VaultRequest>();
+  return c.json(await batch(await directory(c, body), body));
+});
+
+// Fetch the item's parent and its authorization snapshot in a single statement.
+const ITEM_FOR_ACCESS = `SELECT id, type, privacy_salt, privacy_iterations, ciphertext, encryption_iv, encryption_version,
+  updated_at,created_at,deleted_at,group_id,crypto_id,meta_box,(SELECT revision FROM vault_clock) AS snapshot
+  FROM vault_item WHERE id = ?`;
+async function groupedContent(c: Context<Bindings>, row: ItemRow, body: VaultRequest) {
+  const dir = await directory(c, body, row.snapshot);
+  const folder = await dir.access(row.group_id);
+  const { meta, inner } = await unpack(c.env, row, folder);
+  return { dir, folder, meta, inner };
+}
+async function unlockInner(c: Context<Bindings>, id: string, type: string, inner: Inner, key?: string) {
+  if ('data' in inner) return inner.data;
+  if (!key) throw new Error('PRIVACY_PASSWORD_REQUIRED');
+  assertPrivacyNotBlocked(c, id);
+  try {
+    const data = await decryptPrivacySecret(key, type, inner.privacy);
+    clearPrivacyFailures(c, id);
+    return data;
+  } catch (error) {
+    recordPrivacyFailure(c, id);
+    throw error;
+  }
+}
+async function packInner(type: string, data: VaultSecretData, privacy: PrivacyTarget | null): Promise<Inner> {
+  return privacy ? { privacy: await encryptPrivacySecret(privacy.key, privacy.salt, privacy.iterations, type, data) } : { data };
+}
+function publicPrivacy(privacy: PrivacyTarget | null) {
+  return privacy ? { salt: privacy.salt, iterations: privacy.iterations } : null;
+}
+
 app.get("/api/items", async (c) => {
   const limit = 11;
   const q = searchable(normalizeText(c.req.query("q"), 50));
@@ -598,7 +660,7 @@ app.get("/api/items", async (c) => {
   const favorite = c.req.query("favorite") === "1";
   const trash = c.req.query("trash") === "1";
   const cursor = decodeCursor<{ updatedAt: number; id: string }>(c.req.query("cursor"));
-  const clauses = [trash ? "i.deleted_at IS NOT NULL" : "i.deleted_at IS NULL"];
+  const clauses = ['i.group_id IS NULL', trash ? "i.deleted_at IS NOT NULL" : "i.deleted_at IS NULL"];
   const bindings: unknown[] = [];
 
   if (q) {
@@ -634,8 +696,19 @@ app.post("/api/items", async (c) => {
   const privacy = privacyUpdate?.enabled ? privacyTargetFromUpdate(privacyUpdate) : null;
   const id = crypto.randomUUID();
   const now = Date.now();
-  const content = await encryptContent(c, id, input.type, input.secretData!, privacy);
-  await insertStored(c, input, id, now, now, content);
+  const groupId = folderId(payload.groupId);
+  if (groupId !== null) {
+    const dir = await directory(c, payload);
+    const folder = await dir.access(groupId);
+    const inner = await packInner(input.type, input.secretData!, privacy);
+    const meta = { ...input, privacy: publicPrivacy(privacy) };
+    await commit(c.env.DB, dir.snapshot, [await groupedWrite(c.env.DB, folder, id, meta, inner, true)]);
+  } else {
+    const content = await encryptContent(c, id, input.type, input.secretData!, privacy);
+    const stmt = insertStored(c, input, id, now, now, content);
+    if (payload.revision === undefined) await stmt.run();
+    else await commit(c.env.DB, payload.revision, [stmt]);
+  }
   return c.json({
     item: {
       id,
@@ -645,7 +718,7 @@ app.post("/api/items", async (c) => {
       category: input.category,
       tags: input.tags,
       favorite: input.favorite,
-      privacy: privacy ? { salt: privacy.salt, iterations: privacy.iterations } : null,
+      groupId, privacy: publicPrivacy(privacy),
       deletedAt: null,
       createdAt: now,
       updatedAt: now,
@@ -658,12 +731,11 @@ app.put("/api/items/:id", async (c) => {
   const payload = await c.req.json<ItemInput>();
   const input = validateInput(payload, true);
   const privacyUpdate = parsePrivacyUpdate(payload.privacy);
-  const existing = await c.env.DB.prepare(
-    "SELECT id, type, privacy_salt, privacy_iterations, ciphertext, encryption_iv, encryption_version FROM vault_item WHERE id = ?",
-  ).bind(id).first<VaultCipherRow>();
-  if (!existing) throw new Error("ITEM_NOT_FOUND");
-
-  const existingPrivacy = rowPrivacy(existing);
+  const existing = await c.env.DB.prepare(ITEM_FOR_ACCESS).bind(id).first<ItemRow>();
+  if (!existing || existing.deleted_at != null) throw new Error('ITEM_NOT_FOUND');
+  if (payload.groupId !== undefined && payload.groupId !== (existing.group_id ?? null)) throw new Error('VAULT_CHANGED');
+  const grouped = existing.group_id ? await groupedContent(c, existing, payload) : null;
+  const existingPrivacy = grouped ? grouped.meta.privacy : rowPrivacy(existing);
   let target: PrivacyTarget | null;
   if (existingPrivacy) {
     if (!privacyUpdate?.currentKey) throw new Error("PRIVACY_PASSWORD_REQUIRED");
@@ -671,14 +743,17 @@ app.put("/api/items/:id", async (c) => {
       recordPrivacyFailure(c, id);
       throw new Error("PRIVACY_PASSWORD_INVALID");
     }
-    assertPrivacyNotBlocked(c, id);
-    try {
-      await readSecretData(c, existing, privacyUpdate.currentKey, false);
-    } catch (error) {
-      if (error instanceof Error && error.message === "PRIVACY_PASSWORD_INVALID") recordPrivacyFailure(c, id);
-      throw error;
+    if (grouped) await unlockInner(c, id, grouped.meta.type, grouped.inner, privacyUpdate.currentKey);
+    else {
+      assertPrivacyNotBlocked(c, id);
+      try {
+        await readSecretData(c, existing, privacyUpdate.currentKey, false);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'PRIVACY_PASSWORD_INVALID') recordPrivacyFailure(c, id);
+        throw error;
+      }
+      clearPrivacyFailures(c, id);
     }
-    clearPrivacyFailures(c, id);
     if (!privacyUpdate.enabled) {
       target = null;
     } else if (privacyUpdate.key !== undefined || privacyUpdate.salt !== undefined || privacyUpdate.iterations !== undefined) {
@@ -694,9 +769,12 @@ app.put("/api/items/:id", async (c) => {
     target = privacyUpdate?.enabled ? privacyTargetFromUpdate(privacyUpdate) : null;
   }
 
-  const now = Date.now();
-  const content = await encryptContent(c, id, input.type, input.secretData!, target);
-  await overwriteStored(c, input, id, now, content);
+  if (payload.revision !== undefined && payload.revision !== existing.snapshot) throw new Error('VAULT_CHANGED');
+  const write = grouped
+    ? await groupedWrite(c.env.DB, grouped.folder, id, { ...input, privacy: publicPrivacy(target) },
+      await packInner(input.type, input.secretData!, target))
+    : overwriteStored(c, input, id, Date.now(), await encryptContent(c, id, input.type, input.secretData!, target));
+  await commit(c.env.DB, existing.snapshot, [write]);
   return c.json({ ok: true });
 });
 
@@ -721,17 +799,17 @@ app.post("/api/items/batch", async (c) => {
   let statement: D1PreparedStatement;
   if (action === "trash") {
     statement = c.env.DB.prepare(
-      `UPDATE vault_item SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL AND id IN (${placeholders})`,
+      `UPDATE vault_item SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL AND group_id IS NULL AND id IN (${placeholders})`,
     ).bind(now, now, ...ids);
   } else if (action === "restore") {
     statement = c.env.DB.prepare(
-      `UPDATE vault_item SET deleted_at = NULL, updated_at = ? WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`,
+      `UPDATE vault_item SET deleted_at = NULL, updated_at = ? WHERE deleted_at IS NOT NULL AND group_id IS NULL AND id IN (${placeholders})`,
     ).bind(now, ...ids);
   } else if (action === "permanent") {
-    statement = c.env.DB.prepare(`DELETE FROM vault_item WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`).bind(...ids);
+    statement = c.env.DB.prepare(`DELETE FROM vault_item WHERE deleted_at IS NOT NULL AND group_id IS NULL AND id IN (${placeholders})`).bind(...ids);
   } else {
     statement = c.env.DB.prepare(
-      `UPDATE vault_item SET favorite = ? WHERE deleted_at IS NULL AND id IN (${placeholders})`,
+      `UPDATE vault_item SET favorite = ? WHERE deleted_at IS NULL AND group_id IS NULL AND id IN (${placeholders})`,
     ).bind(payload.favorite === true ? 1 : 0, ...ids);
   }
   const result = await statement.run();
@@ -740,19 +818,23 @@ app.post("/api/items/batch", async (c) => {
 
 app.patch("/api/items/:id/favorite", async (c) => {
   const payload = await c.req.json<{ favorite?: unknown }>();
-  const result = await c.env.DB.prepare("UPDATE vault_item SET favorite = ? WHERE id = ?")
+  const result = await c.env.DB.prepare("UPDATE vault_item SET favorite = ? WHERE id = ? AND group_id IS NULL")
     .bind(payload.favorite === true ? 1 : 0, c.req.param("id")).run();
   if (result.meta.changes === 0) throw new Error("ITEM_NOT_FOUND");
   return c.json({ ok: true });
 });
 
 app.post("/api/items/:id/access", async (c) => {
-  const body = await c.req.json<{ privacyKey?: unknown }>().catch(() => ({} as { privacyKey?: unknown }));
+  const body = await c.req.json<VaultRequest & { privacyKey?: string }>().catch(() => ({} as VaultRequest & { privacyKey?: string }));
   const privacyKey = typeof body.privacyKey === "string" ? body.privacyKey : "";
-  const row = await c.env.DB.prepare(
-    "SELECT id, type, privacy_salt, privacy_iterations, ciphertext, encryption_iv, encryption_version FROM vault_item WHERE id = ?",
-  ).bind(c.req.param("id")).first<VaultCipherRow>();
-  if (!row) throw new Error("ITEM_NOT_FOUND");
+  const row = await c.env.DB.prepare(ITEM_FOR_ACCESS).bind(c.req.param('id')).first<ItemRow>();
+  if (!row) throw new Error('ITEM_NOT_FOUND');
+  if (row.group_id) {
+    const { meta, inner } = await groupedContent(c, row, body);
+    const secretData = await unlockInner(c, row.id, meta.type, inner, privacyKey);
+    if (await revision(c.env.DB) !== row.snapshot) throw new Error('VAULT_CHANGED');
+    return c.json({ secretData });
+  }
   if (rowPrivacy(row)) {
     if (!privacyKey) throw new Error("PRIVACY_PASSWORD_REQUIRED");
     assertPrivacyNotBlocked(c, row.id);
@@ -770,17 +852,17 @@ app.post("/api/items/:id/access", async (c) => {
 
 app.post("/api/items/:id/otp/next", async (c) => {
   const id = c.req.param("id");
-  const body = await c.req.json<{ privacyKey?: unknown }>().catch(() => ({} as { privacyKey?: unknown }));
+  const body = await c.req.json<VaultRequest & { privacyKey?: string }>().catch(() => ({} as VaultRequest & { privacyKey?: string }));
   const privacyKey = typeof body.privacyKey === "string" ? body.privacyKey : "";
-  const row = await c.env.DB.prepare(
-    "SELECT id, type, privacy_salt, privacy_iterations, ciphertext, encryption_iv, encryption_version, updated_at FROM vault_item WHERE id = ? AND deleted_at IS NULL",
-  ).bind(id).first<VaultCipherRow & { updated_at: number }>();
-  if (!row) throw new Error("ITEM_NOT_FOUND");
-  if (row.type !== "two-factor") throw new Error("OTP_TYPE_REQUIRED");
+  const row = await c.env.DB.prepare(`${ITEM_FOR_ACCESS} AND deleted_at IS NULL`).bind(id).first<ItemRow>();
+  if (!row) throw new Error('ITEM_NOT_FOUND');
+  const grouped = row.group_id ? await groupedContent(c, row, body) : null;
+  if ((grouped?.meta.type ?? row.type) !== 'two-factor') throw new Error('OTP_TYPE_REQUIRED');
 
-  const privacy = rowPrivacy(row);
+  const privacy = grouped ? grouped.meta.privacy : rowPrivacy(row);
   let data: VaultSecretData;
-  if (privacy) {
+  if (grouped) data = await unlockInner(c, id, grouped.meta.type, grouped.inner, privacyKey);
+  else if (privacy) {
     if (!privacyKey) throw new Error("PRIVACY_PASSWORD_REQUIRED");
     assertPrivacyNotBlocked(c, id);
     try {
@@ -802,12 +884,18 @@ app.post("/api/items/:id/otp/next", async (c) => {
   const target = privacy
     ? { key: privacyKey, salt: privacy.salt, iterations: privacy.iterations }
     : null;
+  if (grouped) {
+    const inner = await packInner(grouped.meta.type, { ...data, fields: nextFields }, target);
+    const write = await groupedWrite(c.env.DB, grouped.folder, id, grouped.meta, inner);
+    await commit(c.env.DB, row.snapshot, [write]);
+    return c.json({ code, counter: String(config.counter + 1), updatedAt: Date.now() });
+  }
   const content = await encryptContent(c, id, row.type, { ...data, fields: nextFields }, target);
   const updatedAt = Math.max(Date.now(), row.updated_at + 1);
   const result = await c.env.DB.prepare(
     `UPDATE vault_item SET ciphertext = ?, encryption_iv = ?, encryption_version = ?, updated_at = ?,
      privacy_salt = ?, privacy_iterations = ?
-     WHERE id = ? AND updated_at = ? AND deleted_at IS NULL`,
+     WHERE id = ? AND updated_at = ? AND deleted_at IS NULL AND group_id IS NULL`,
   ).bind(
     content.ciphertext, content.encryptionIv, content.encryptionVersion, updatedAt,
     content.privacySalt, content.privacyIterations, id, row.updated_at,
@@ -818,7 +906,7 @@ app.post("/api/items/:id/otp/next", async (c) => {
 
 app.delete("/api/items/:id", async (c) => {
   const now = Date.now();
-  const result = await c.env.DB.prepare("UPDATE vault_item SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
+  const result = await c.env.DB.prepare("UPDATE vault_item SET deleted_at = ?, updated_at = ? WHERE id = ? AND group_id IS NULL AND deleted_at IS NULL")
     .bind(now, now, c.req.param("id")).run();
   if (result.meta.changes === 0) throw new Error("ITEM_NOT_FOUND");
   return c.json({ ok: true });
@@ -826,14 +914,14 @@ app.delete("/api/items/:id", async (c) => {
 
 app.post("/api/items/:id/restore", async (c) => {
   const now = Date.now();
-  const result = await c.env.DB.prepare("UPDATE vault_item SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL")
+  const result = await c.env.DB.prepare("UPDATE vault_item SET deleted_at = NULL, updated_at = ? WHERE id = ? AND group_id IS NULL AND deleted_at IS NOT NULL")
     .bind(now, c.req.param("id")).run();
   if (result.meta.changes === 0) throw new Error("ITEM_NOT_FOUND");
   return c.json({ ok: true });
 });
 
 app.delete("/api/items/:id/permanent", async (c) => {
-  const result = await c.env.DB.prepare("DELETE FROM vault_item WHERE id = ? AND deleted_at IS NOT NULL")
+  const result = await c.env.DB.prepare("DELETE FROM vault_item WHERE id = ? AND group_id IS NULL AND deleted_at IS NOT NULL")
     .bind(c.req.param("id")).run();
   if (result.meta.changes === 0) throw new Error("ITEM_NOT_DELETED");
   return c.json({ ok: true });
@@ -844,17 +932,18 @@ app.post("/api/export", async (c) => {
     .catch(() => ({}) as { key?: unknown; salt?: unknown; iterations?: unknown });
   const salt = typeof body.salt === "string" ? body.salt : "";
   const iterations = typeof body.iterations === "number" ? body.iterations : BACKUP_KDF_ITERATIONS;
-  if (!isBase64Url(salt) || !Number.isInteger(iterations)
+  if (!isValidBackupSalt(salt) || !Number.isInteger(iterations)
     || iterations < BACKUP_MIN_ITERATIONS || iterations > BACKUP_MAX_ITERATIONS) {
     throw new Error("BACKUP_PARAMS_INVALID");
   }
   const key = await backupKey(typeof body.key === "string" ? body.key : "");
-
+  const snapshot = await revision(c.env.DB);
   const result = await c.env.DB.prepare(
     `SELECT ${ITEM_COLUMNS}, ciphertext, encryption_iv, encryption_version FROM vault_item
-     WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC`,
-  ).all<VaultItemRow>();
+     WHERE group_id IS NULL AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC LIMIT ?`,
+  ).bind(BACKUP_MAX_ITEMS + 1).all<VaultItemRow>();
   const rows = result.results ?? [];
+  if (rows.length > BACKUP_MAX_ITEMS) throw new Error('BACKUP_TOO_LARGE');
   const items: BackupItem[] = [];
   for (const row of rows) {
     const item = toVaultItem(row);
@@ -877,15 +966,16 @@ app.post("/api/export", async (c) => {
     } else {
       items.push({
         ...metadata,
-        secretData: await readSecretData(c, row),
+        secretData: await readSecretData(c, row, undefined, false),
       });
     }
   }
 
-  const payload: BackupPayload = { items };
-  if (backupPayloadSize(payload) > BACKUP_MAX_BYTES) throw new Error("BACKUP_TOO_LARGE");
+  const payload: BackupPayload = { items, ...await exportGroups(c.env) };
+  if (snapshot !== await revision(c.env.DB)) throw new Error('VAULT_CHANGED');
+  validateGroups(payload);
   const artifact = await encryptBackupPayload(key, payload);
-  return c.json(createBackupFile(artifact, { salt, iterations, itemCount: items.length }));
+  return c.json(createBackupFile(artifact, { salt, iterations, itemCount: countItems(payload) }));
 });
 
 app.post("/api/import/preview", async (c) => {
@@ -894,9 +984,10 @@ app.post("/api/import/preview", async (c) => {
   const { payload } = await readBackupPayload(c, body);
   const ids = payload.items.map((item) => item.id);
   const existing = await existingIds(c, ids);
+  const plan = await planGroupImport(c.env, payload, 'merge');
   return c.json({
-    itemCount: payload.items.length,
-    conflicting: ids.filter((id) => existing.has(id)).length,
+    itemCount: countItems(payload), groupCount: payload.groups?.length ?? 0,
+    conflicting: plan.conflicting + ids.filter((id) => existing.has(id)).length,
     sample: payload.items.slice(0, 20).map((item) => ({
       name: item.name,
       type: item.type,
@@ -913,47 +1004,24 @@ app.post("/api/import", async (c) => {
   const { payload } = await readBackupPayload(c, body);
 
   const now = Date.now();
-  const existing = mode === "overwrite" ? await existingIds(c, payload.items.map((item) => item.id)) : new Set<string>();
-  let created = 0;
-  let overwritten = 0;
-  let failed = 0;
-
+  const snapshot = await revision(c.env.DB);
+  const plan = await planGroupImport(c.env, payload, mode);
+  const existing = mode === 'overwrite' ? await existingIds(c, payload.items.map(item => item.id)) : new Set<string>();
   for (const item of payload.items) {
-    try {
-      const record = item as unknown as Record<string, unknown>;
-      const privacy = record.privacy as PrivacyEnvelope | undefined;
-      const secretData = record.secretData as VaultSecretData | undefined;
-      const input = validateInput({
-        name: item.name,
-        type: item.type,
-        provider: item.provider,
-        category: item.category,
-        tags: item.tags,
-        favorite: item.favorite,
-        secretData: privacy ? undefined : secretData,
-      }, !privacy);
-      const createdAt = typeof item.createdAt === "number" && item.createdAt > 0 ? item.createdAt : now;
-      const updatedAt = typeof item.updatedAt === "number" && item.updatedAt > 0 ? item.updatedAt : now;
-      const overwrite = mode === "overwrite" && existing.has(item.id);
-      const id = overwrite ? item.id : mode === "overwrite" ? item.id : crypto.randomUUID();
-      if (privacy) {
-        const content = await contentFromPrivacyEnvelope(c, id, input.type, privacy);
-        if (overwrite) await overwriteStored(c, input, id, now, content);
-        else await insertStored(c, input, id, createdAt, updatedAt, content);
-      } else if (overwrite) {
-        await overwriteItem(c, input, id, now);
-      } else {
-        await insertItem(c, input, id, createdAt, updatedAt);
-      }
-      if (overwrite) overwritten += 1;
-      else created += 1;
-    } catch (error) {
-      failed += 1;
-      console.error("CFKey import item failed", { code: error instanceof Error ? error.message : "UNKNOWN_ERROR" });
+    const input = validateInput({ ...item, privacy: undefined }, !item.privacy, true);
+    const id = mode === 'overwrite' ? item.id : crypto.randomUUID();
+    const content = item.privacy ? await contentFromPrivacyEnvelope(c, id, input.type, item.privacy)
+      : await encryptContent(c, id, input.type, input.secretData!, null);
+    if (existing.has(item.id)) {
+      plan.statements.push(overwriteStored(c, input, id, now, content));
+      plan.overwritten++;
+    } else {
+      plan.statements.push(insertStored(c, input, id, item.createdAt || now, item.updatedAt || now, content));
+      plan.created++;
     }
   }
-
-  return c.json({ created, overwritten, failed });
+  await commit(c.env.DB, snapshot, plan.statements);
+  return c.json({ created: plan.created, overwritten: plan.overwritten, failed: 0 });
 });
 
 export default app;

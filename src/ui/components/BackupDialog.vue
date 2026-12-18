@@ -199,10 +199,10 @@ async function runImport(mode: "merge" | "overwrite") {
               <NFlex align="center" :size="6">
                 <NIcon><FileWarning /></NIcon>
                 <NText>
-                  该备份包含 {{ preview.itemCount }} 条密钥，其中 {{ preview.conflicting }} 条与现有记录 id 相同。
+                  {{ preview.groupCount ?? 0 }} 个分组，{{ preview.itemCount }} 条密钥，{{ preview.conflicting }} 条记录冲突。
                 </NText>
               </NFlex>
-              <NText depth="3">合并新建不会覆盖任何现有内容；覆盖还原会用备份内容替换同 id 的记录。</NText>
+              <NText depth="3">合并新建不会覆盖任何现有内容；覆盖还原不会替换冲突的分组或分组内密钥，只会覆盖可还原的根目录记录。</NText>
             </NFlex>
           </NAlert>
           <NFlex :size="10" :wrap="false">

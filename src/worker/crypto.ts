@@ -40,7 +40,7 @@ export async function verifySignedToken(secret: string, token: string | undefine
   }
 }
 
-async function deriveVaultKey(secret: string): Promise<CryptoKey> {
+export async function deriveVaultKey(secret: string): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey("raw", encoder.encode(secret), "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
     { name: "HKDF", hash: "SHA-256", salt: HKDF_SALT, info: HKDF_INFO },

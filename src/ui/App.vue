@@ -1,17 +1,22 @@
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { DatabaseBackup, LogOut, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal } from "@lucide/vue";
+import { ChevronRight, DatabaseBackup, FolderPlus, LogOut, Plus, RefreshCw, Search, ShieldCheck } from "@lucide/vue";
 import {
-  NButton, NCard, NConfigProvider, NDrawer, NDrawerContent, NFlex, NForm,
-  NFormItem, NGlobalStyle, NH1, NIcon, NInput, NLayout, NLayoutHeader,
-  NList, NListItem, NP, NResult, NSpin, NTag, NText, NThing,
+  NButton, NCard, NConfigProvider, NFlex, NForm, NFormItem, NGlobalStyle, NH1, NIcon,
+  NInput, NList, NListItem, NResult, NSpin, NTag, NText, NThing,
   createDiscreteApi, zhCN, type GlobalThemeOverrides,
 } from "naive-ui";
+import type { GroupKeys, VaultGroup } from "@shared/groups";
+import { cancelled, emptySelection, lineage, useVault, type BatchAction, type GroupId, type Selection } from "./vault";
+import GroupTree from "./components/GroupTree.vue";
+import GroupPassword from "./components/GroupPassword.vue";
+import GroupEditor from "./components/GroupEditor.vue";
+import MoveDialog from "./components/MoveDialog.vue";
 import { bytesToBase64Url } from "@shared/base64-url";
 import { REQUIRED_SECRET_NAMES } from "@shared/config";
 import { PRIVACY_KDF_ITERATIONS, createPrivacySalt, derivePrivacyKey } from "@shared/privacy";
 import { TEMPLATE_BY_ID } from "@shared/templates";
-import type { ItemInput, PrivacyUpdate, VaultItem, VaultItemPage, VaultSecretData } from "@shared/types";
+import type { ItemInput, PrivacyUpdate, VaultItem, VaultSecretData } from "@shared/types";
 import {
   CLASSIFICATION_FILTER_OPTIONS, CLASSIFICATION_LEAF_BY_ID, createClassificationOptions,
   databaseCategoryForEngine, databaseEngineForCategory, providerOptionsForCategory,
@@ -25,7 +30,7 @@ import VaultDetailPane from "./components/VaultDetailPane.vue";
 import VaultEditorModal from "./components/VaultEditorModal.vue";
 import VaultListPane from "./components/VaultListPane.vue";
 import { buildDatabaseConnectionString, parseDatabaseConnectionString } from "./database-connection";
-import type { FormState, SessionState, ViewMode } from "./types";
+import type { FormState, SessionState } from "./types";
 
 const themeOverrides: GlobalThemeOverrides = {
   common: {
@@ -46,17 +51,30 @@ const { message: uiMessage, dialog } = createDiscreteApi(["message", "dialog"], 
 const session = ref<SessionState | null>(null);
 const password = ref("");
 const loginBusy = ref(false);
-const items = ref<VaultItem[]>([]);
+const vault = useVault(closeDetail, handleError);
+const {
+  items, groups, groupId, tree, keys, current, trail, expanded, mode, category, query, revision,
+  selection, page, loading, nextCursor, loadError, challenge, respond, filter, load, navigate,
+} = vault;
+const branches = computed(() => {
+  const byParent = new Map<GroupId, VaultGroup[]>();
+  for (const group of tree.value) {
+    const siblings = byParent.get(group.parentId) ?? [];
+    siblings.push(group);
+    byParent.set(group.parentId, siblings);
+  }
+  return byParent;
+});
+const crumbs = ref<HTMLElement>();
+watch(trail, () => {
+  if (crumbs.value) crumbs.value.scrollLeft = crumbs.value.scrollWidth;
+}, { flush: "post" });
+const unlocked = computed(() => new Set(Object.keys(keys.value)));
+const groupEditor = ref<{ group: VaultGroup | null }>();
+const groupError = ref("");
+const moving = ref<Selection>();
 const selectedId = ref("");
-const nextCursor = ref<string | null>(null);
-const currentPage = ref(1);
-const pageCursors = ref<(string | null)[]>([null]);
-const loadingItems = ref(false);
-const query = ref("");
-const categoryFilter = ref("");
-const favoriteFilter = ref(false);
-const trashFilter = ref(false);
-const filtersOpen = ref(false);
+let detailEpoch = 0;
 const formOpen = ref(false);
 const backupOpen = ref(false);
 const saving = ref(false);
@@ -70,9 +88,9 @@ const privacyError = ref("");
 const privacyBusy = ref(false);
 const otpCode = ref("");
 const otpBusy = ref(false);
-const selectedItemIds = ref<string[]>([]);
 const batchBusy = ref(false);
-let searchTimer: ReturnType<typeof setTimeout> | undefined;
+const busy = computed(() => batchBusy.value || otpBusy.value || saving.value);
+const canWrite = computed(() => !loading.value && !busy.value && !loadError.value);
 
 const emptyForm = (): FormState => ({
   id: "", name: "", type: "generic", provider: "", category: "other.generic",
@@ -88,16 +106,13 @@ const formClassificationOptions = computed(() => createClassificationOptions(
 const formProviderOptions = computed(() => providerOptionsForCategory(form.category));
 
 const selected = computed(() => items.value.find((item) => item.id === selectedId.value) ?? null);
-const selectedItems = computed(() => items.value.filter((item) => selectedItemIds.value.includes(item.id)));
-const batchFavoriteTarget = computed(() => !selectedItems.value.length || !selectedItems.value.every((item) => item.favorite));
 const formTemplate = computed(() => TEMPLATE_BY_ID.get(form.type) ?? TEMPLATE_BY_ID.get("generic")!);
-const activeFilters = computed(() => Number(Boolean(categoryFilter.value)) + Number(favoriteFilter.value) + Number(trashFilter.value));
-const viewMode = computed<ViewMode>({
-  get: () => trashFilter.value ? "trash" : favoriteFilter.value ? "favorites" : "all",
-  set: (value) => {
-    favoriteFilter.value = value === "favorites";
-    trashFilter.value = value === "trash";
-  },
+watch(selected, (item, old) => {
+  if (!item) closeDetail();
+  else if (item.id === old?.id && item.privacy?.salt !== old?.privacy?.salt && !saving.value) {
+    closeDetail();
+    selectItem(item);
+  }
 });
 const canSave = computed(() => Boolean(form.name.trim()) && formTemplate.value.fields
   .filter((field) => field.required && !field.hidden
@@ -121,7 +136,7 @@ function normalizeSession(value: unknown): SessionState {
   };
 }
 
-function announce(text: string) { uiMessage.success(text, { duration: 2200 }); }
+function announce(text: string) { uiMessage.destroyAll(); uiMessage.success(text, { duration: 2200 }); }
 function showError(value: unknown) { uiMessage.error(value instanceof Error ? value.message : "操作失败", { duration: 4000 }); }
 function readySession(authenticated: boolean): SessionState {
   return { ready: true, required: [...REQUIRED_SECRET_NAMES], missing: [], authenticated };
@@ -129,7 +144,7 @@ function readySession(authenticated: boolean): SessionState {
 
 async function refreshSession() {
   session.value = normalizeSession(await api<unknown>("/api/auth/session"));
-  if (session.value.authenticated) await reloadFirstPage();
+  if (session.value.authenticated) await load();
 }
 
 async function login() {
@@ -138,161 +153,133 @@ async function login() {
     await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: password.value }) });
     password.value = "";
     session.value = readySession(true);
-    await reloadFirstPage();
+    await load();
   } catch (value) { showError(value); }
   finally { loginBusy.value = false; }
 }
 
-async function logout() {
-  await api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
-  formOpen.value = false;
-  backupOpen.value = false;
-  clearSecretData();
-  clearPrivacyKey();
-  clearFormFields();
-  items.value = [];
-  selectedId.value = "";
-  selectedItemIds.value = [];
+function logout() {
   session.value = readySession(false);
+  vault.reset();
+  backupOpen.value = false;
+  dialog.destroyAll();
+  uiMessage.destroyAll();
+  return api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
 }
 
-function itemQuery(cursor?: string | null) {
-  const params = new URLSearchParams();
-  if (query.value.trim()) params.set("q", query.value.trim());
-  if (categoryFilter.value) params.set("category", categoryFilter.value);
-  if (favoriteFilter.value) params.set("favorite", "1");
-  if (trashFilter.value) params.set("trash", "1");
-  if (cursor) params.set("cursor", cursor);
-  return `/api/items?${params}`;
-}
-
-function resetPagination() {
-  selectedItemIds.value = [];
-  currentPage.value = 1;
-  pageCursors.value = [null];
-  nextCursor.value = null;
-}
-
-async function loadItems(page = 1, cursor: string | null = pageCursors.value[page - 1] ?? null) {
-  loadingItems.value = true;
-  try {
-    const result = await api<VaultItemPage>(itemQuery(cursor));
-    items.value = result.items;
-    selectedItemIds.value = selectedItemIds.value.filter((id) => result.items.some((item) => item.id === id));
-    currentPage.value = page;
-    nextCursor.value = result.nextCursor;
-    if (!items.value.some((item) => item.id === selectedId.value)) {
-      clearSecretData();
-      clearPrivacyKey();
-      selectedId.value = "";
+function handleError(error: unknown) {
+  if (error === cancelled) return;
+  if (error instanceof ApiError) {
+    if (error.status === 401) { void logout(); return; }
+    if (error.code === "VAULT_CHANGED" || error.code.startsWith("GROUP_PASSWORD") || error.code === "GROUP_LOCKED") {
+      vault.reset();
+      void load();
     }
-    const selectedItem = items.value.find((item) => item.id === selectedId.value);
-    if (selectedItem) await loadSecretData(selectedItem);
-    else clearSecretData();
-  } catch (value) {
-    if (value instanceof ApiError && value.status === 401) return logout();
-    showError(value);
-  } finally {
-    loadingItems.value = false;
   }
+  showError(error);
 }
-
-async function reloadFirstPage() {
-  resetPagination();
-  await loadItems(1, null);
-}
-
-async function nextPage() {
-  if (!nextCursor.value) return;
-  selectedItemIds.value = [];
-  pageCursors.value[currentPage.value] = nextCursor.value;
-  await loadItems(currentPage.value + 1, nextCursor.value);
-}
-
-async function previousPage() {
-  if (currentPage.value <= 1) return;
-  selectedItemIds.value = [];
-  await loadItems(currentPage.value - 1, pageCursors.value[currentPage.value - 2] ?? null);
-}
-
-watch([query, categoryFilter, favoriteFilter, trashFilter], () => {
-  selectedItemIds.value = [];
-  window.clearTimeout(searchTimer);
-  searchTimer = window.setTimeout(() => void reloadFirstPage(), 350);
-});
 
 function selectItem(item: VaultItem) {
-  if (selectedId.value !== item.id) clearPrivacyKey();
+  if (busy.value || (selectedId.value === item.id && !secretError.value)) return;
+  closeDetail();
   selectedId.value = item.id;
-  clearSecretData();
   void loadSecretData(item);
 }
 
-function toggleSelection(id: string) {
-  selectedItemIds.value = selectedItemIds.value.includes(id)
-    ? selectedItemIds.value.filter((itemId) => itemId !== id)
-    : [...selectedItemIds.value, id];
+function openGroupEditor(group: VaultGroup | null = null) {
+  groupError.value = "";
+  groupEditor.value = { group };
 }
 
-function togglePageSelection() {
-  const pageIds = items.value.map((item) => item.id);
-  const allSelected = pageIds.length > 0 && pageIds.every((id) => selectedItemIds.value.includes(id));
-  selectedItemIds.value = allSelected
-    ? selectedItemIds.value.filter((id) => !pageIds.includes(id))
-    : [...new Set([...selectedItemIds.value, ...pageIds])];
+async function saveGroup(name: string, currentPassword: string, password: string | null) {
+  if (!groupEditor.value || !canWrite.value) return;
+  const { group } = groupEditor.value;
+  const token = vault.snapshot();
+  const access = { ...keys.value };
+  groupError.value = "";
+  saving.value = true;
+  try {
+    if (group?.privacy && currentPassword) {
+      access[group.id] = await derivePrivacyKey(currentPassword, group.privacy.salt, group.privacy.iterations);
+    }
+    let privacy: PrivacyUpdate | undefined;
+    if (password) {
+      const salt = createPrivacySalt();
+      const iterations = PRIVACY_KDF_ITERATIONS;
+      privacy = { enabled: true, salt, iterations, key: await derivePrivacyKey(password, salt, iterations) };
+    } else if (group?.privacy && password === null) privacy = { enabled: false };
+    if (!vault.isCurrent(token)) return;
+    const request = (keys: GroupKeys) => api(group ? `/api/groups/${group.id}` : "/api/groups", {
+      method: "POST", body: JSON.stringify({ name, ...(!group ? { parentId: groupId.value } : {}), privacy, keys, revision: revision.value }),
+    });
+    // A password change must verify the freshly entered password, not the cached key.
+    if (currentPassword) await request(access);
+    else await vault.authorized(request, access);
+    if (!vault.isCurrent(token)) return;
+    if (group && privacy && group.id === groupId.value) {
+      const updated = { ...keys.value };
+      if (privacy.key) updated[group.id] = privacy.key;
+      else delete updated[group.id];
+      keys.value = updated;
+    }
+    groupEditor.value = undefined;
+    announce(group ? "分组已更新" : "分组已创建");
+    await load();
+  } catch (error) {
+    if (error === cancelled || !vault.isCurrent(token)) return;
+    if (error instanceof ApiError && (error.status === 401 || error.code === "VAULT_CHANGED")) handleError(error);
+    else groupError.value = error instanceof Error ? error.message : "保存失败";
+  } finally { saving.value = false; }
 }
 
-async function executeBatch(action: "trash" | "restore" | "permanent" | "favorite") {
-  const ids = [...selectedItemIds.value];
-  if (!ids.length || batchBusy.value) return;
-  const favoriteTarget = batchFavoriteTarget.value;
+async function executeBatch(action: BatchAction, source: Selection, targetId?: GroupId, access = keys.value) {
+  if (!canWrite.value) return;
+  const favorite = action === "favorite" ? !items.value.filter((item) => source.itemIds.includes(item.id)).every((item) => item.favorite) : undefined;
   batchBusy.value = true;
   try {
-    const result = await api<{ affected: number }>("/api/items/batch", {
-      method: "POST",
-      body: JSON.stringify({
-        action,
-        ids,
-        ...(action === "favorite" ? { favorite: favoriteTarget } : {}),
-      }),
-    });
-    if (selectedId.value && ids.includes(selectedId.value)) {
-      selectedId.value = "";
-      clearSecretData();
-      clearPrivacyKey();
-    }
-    selectedItemIds.value = [];
-    const labels = {
-      trash: "已移入回收站",
-      restore: "已恢复",
-      permanent: "已永久删除",
-      favorite: favoriteTarget ? "已收藏" : "已取消收藏",
-    } as const;
-    announce(`${labels[action]} ${result.affected} 条密钥`);
-    await reloadFirstPage();
-  } catch (value) {
-    if (value instanceof ApiError && value.status === 401) return logout();
-    showError(value);
-  } finally {
-    batchBusy.value = false;
-  }
+    await vault.authorized((keys) => api("/api/vault/batch", {
+      method: "POST", body: JSON.stringify({ action, ...source, targetId, favorite, keys, revision: revision.value }),
+    }), access);
+    const labels = { trash: "已移入回收站", restore: "已恢复", permanent: "已永久删除", move: "已移动", favorite: favorite ? "已收藏" : "已取消收藏" };
+    announce(labels[action]);
+    moving.value = undefined;
+    await load(1, action === "favorite");
+  } catch (error) {
+    moving.value = undefined;
+    handleError(error);
+  } finally { batchBusy.value = false; }
 }
 
-function batchItems(action: "trash" | "restore" | "permanent" | "favorite") {
-  const count = selectedItemIds.value.length;
-  if (!count) return;
-  if (action !== "trash" && action !== "permanent") {
-    void executeBatch(action);
-    return;
+function batch(action: BatchAction, source = selection.value, name?: string) {
+  // A recursive search can match a folder and its descendants. Submit each
+  // subtree only once so a move cannot flatten it or delete anything twice.
+  if (source.groupIds.length && mode.value !== "trash") {
+    const selectedGroups = new Set(source.groupIds);
+    const covered = (id?: GroupId) => lineage(tree.value, id ?? null).some((node) => selectedGroups.has(node.id));
+    source = {
+      groupIds: source.groupIds.filter((id) => !covered(tree.value.find((node) => node.id === id)?.parentId)),
+      itemIds: source.itemIds.filter((id) => !covered(items.value.find((item) => item.id === id)?.groupId)),
+    };
   }
+  const count = source.groupIds.length + source.itemIds.length;
+  if (!count || !canWrite.value) return;
+  if (count > 100) { showError(new Error("一次最多操作 100 项")); return; }
+  if (action === "move") { moving.value = source; return; }
+  if (action === "favorite" || action === "restore") { void executeBatch(action, source); return; }
+  const permanent = action === "permanent";
+  const target = name ? `「${name}」` : `选中的 ${count} 项`;
+  const contents = source.groupIds.length ? "（含子分组和密钥）" : "";
   dialog.warning({
-    title: action === "permanent" ? "永久删除密钥" : "移入回收站",
-    content: action === "permanent" ? `确定永久删除选中的 ${count} 条密钥？删除后无法恢复。` : `确定将选中的 ${count} 条密钥移入回收站？`,
-    positiveText: action === "permanent" ? "永久删除" : "移入回收站",
-    negativeText: "取消",
+    title: permanent ? "永久删除" : "移入回收站",
+    content: permanent ? `永久删除${target}${contents}？此操作无法撤销。` : `将${target}${contents}移入回收站？`,
+    positiveText: permanent ? "永久删除" : "移入回收站", negativeText: "取消",
     positiveButtonProps: { type: "error" },
-    onPositiveClick: () => executeBatch(action),
+    onPositiveClick: () => { void executeBatch(action, source); },
   });
+}
+
+function itemAction(action: BatchAction, item: VaultItem) {
+  batch(action, { itemIds: [item.id], groupIds: [] }, item.name);
 }
 
 function resetForm() { Object.assign(form, emptyForm()); }
@@ -408,32 +395,37 @@ async function preparePrivacyForSave(): Promise<PreparedPrivacy> {
 }
 
 async function commitSave() {
-  if (!canSave.value) return;
+  if (!canSave.value || !canWrite.value || !formOpen.value) return;
+  const token = vault.snapshot();
   syncDatabaseConnectionString();
   saving.value = true;
   try {
     const prepared = await preparePrivacyForSave();
-    const payload = formPayload(prepared.update);
+    if (!vault.isCurrent(token)) return;
+    const payload = { ...formPayload(prepared.update), keys: keys.value, revision: revision.value, ...(!form.id ? { groupId: groupId.value } : {}) };
     const itemId = form.id;
     if (itemId) {
       await api(`/api/items/${itemId}`, { method: "PUT", body: JSON.stringify(payload) });
+      if (!vault.isCurrent(token)) return;
       announce("密钥已更新");
       if (prepared.enabled && prepared.key) privacyKey.value = { itemId, key: prepared.key };
       else clearPrivacyKey();
     } else {
       await api("/api/items", { method: "POST", body: JSON.stringify(payload) });
+      if (!vault.isCurrent(token)) return;
       announce("密钥已创建");
     }
     formOpen.value = false;
     clearFormFields();
     clearSecretData();
-    await reloadFirstPage();
-  } catch (value) { showError(value); }
+    await load(1, !!itemId);
+    if (selected.value?.id === itemId) await loadSecretData(selected.value, true);
+  } catch (value) { if (vault.isCurrent(token)) handleError(value); }
   finally { saving.value = false; }
 }
 
 async function saveItem() {
-  if (!canSave.value) return;
+  if (!canSave.value || !canWrite.value) return;
   if (form.originalPrivacy && !form.privacyEnabled) {
     dialog.warning({
       title: "取消隐私保护",
@@ -465,6 +457,7 @@ function clearSecretData() {
 }
 
 async function loadSecretData(item: VaultItem, force = false) {
+  const token = ++detailEpoch;
   const itemId = item.id;
   if (!force && secretItemId.value === itemId && secretData.value) return;
   const key = privacyKey.value?.itemId === itemId ? privacyKey.value.key : "";
@@ -486,12 +479,13 @@ async function loadSecretData(item: VaultItem, force = false) {
   try {
     const result = await api<{ secretData: VaultSecretData }>(`/api/items/${itemId}/access`, {
       method: "POST",
-      ...(item.privacy ? { body: JSON.stringify({ privacyKey: key }) } : {}),
+      body: JSON.stringify({ keys: keys.value, privacyKey: key || undefined }),
     });
-    if (selectedId.value === itemId) secretData.value = result.secretData;
+    if (token === detailEpoch && selectedId.value === itemId) secretData.value = result.secretData;
   } catch (value) {
-    if (value instanceof ApiError && value.status === 401) return logout();
-    if (selectedId.value === itemId) {
+    if (token !== detailEpoch) return;
+    if (value instanceof ApiError && (value.status === 401 || value.code.startsWith("GROUP_") || value.code === "VAULT_CHANGED")) return handleError(value);
+    if (token === detailEpoch && selectedId.value === itemId) {
       if (value instanceof ApiError && (
         value.code === "PRIVACY_PASSWORD_INVALID"
         || value.code === "PRIVACY_PASSWORD_REQUIRED"
@@ -504,7 +498,7 @@ async function loadSecretData(item: VaultItem, force = false) {
       }
     }
   } finally {
-    if (selectedId.value === itemId) secretLoading.value = false;
+    if (token === detailEpoch && selectedId.value === itemId) secretLoading.value = false;
   }
 }
 
@@ -516,25 +510,28 @@ function privacyErrorMessage(value: unknown): string {
 async function unlockPrivacy(password: string) {
   const item = selected.value;
   if (!item?.privacy || privacyBusy.value) return;
+  const token = ++detailEpoch;
   privacyBusy.value = true;
   privacyError.value = "";
   try {
     const key = await derivePrivacyKey(password, item.privacy.salt, item.privacy.iterations);
+    if (token !== detailEpoch) return;
     const result = await api<{ secretData: VaultSecretData }>(`/api/items/${item.id}/access`, {
       method: "POST",
-      body: JSON.stringify({ privacyKey: key }),
+      body: JSON.stringify({ keys: keys.value, privacyKey: key }),
     });
-    if (selectedId.value === item.id) {
+    if (token === detailEpoch && selectedId.value === item.id) {
       privacyKey.value = { itemId: item.id, key };
       secretItemId.value = item.id;
       secretData.value = result.secretData;
       secretError.value = "";
     }
   } catch (value) {
-    if (value instanceof ApiError && value.status === 401) return logout();
-    if (selectedId.value === item.id) privacyError.value = privacyErrorMessage(value);
+    if (token !== detailEpoch) return;
+    if (value instanceof ApiError && (value.status === 401 || value.code.startsWith("GROUP_") || value.code === "VAULT_CHANGED")) return handleError(value);
+    if (token === detailEpoch && selectedId.value === item.id) privacyError.value = privacyErrorMessage(value);
   } finally {
-    if (selectedId.value === item.id) privacyBusy.value = false;
+    if (token === detailEpoch && selectedId.value === item.id) privacyBusy.value = false;
   }
 }
 
@@ -550,7 +547,8 @@ async function copyField(fieldId: string) {
 }
 
 async function generateOtp(item: VaultItem) {
-  if (item.type !== "two-factor" || otpBusy.value) return;
+  if (item.type !== "two-factor" || !canWrite.value) return;
+  const token = detailEpoch;
   const key = item.privacy ? (privacyKey.value?.itemId === item.id ? privacyKey.value.key : "") : "";
   if (item.privacy && !key) {
     showError(new Error("请先解锁隐私记录"));
@@ -560,22 +558,24 @@ async function generateOtp(item: VaultItem) {
   try {
     const result = await api<{ code: string; counter: string; updatedAt: number }>(`/api/items/${item.id}/otp/next`, {
       method: "POST",
-      body: JSON.stringify(item.privacy ? { privacyKey: key } : {}),
+      body: JSON.stringify({ keys: keys.value, privacyKey: key || undefined, revision: revision.value }),
     });
-    if (selectedId.value === item.id && secretData.value) {
+    if (token === detailEpoch && selectedId.value === item.id && secretData.value) {
       secretData.value.fields.counter = result.counter;
       otpCode.value = result.code;
       item.updatedAt = result.updatedAt;
     }
-    announce("HOTP 验证码已生成");
+    if (session.value?.authenticated && token === detailEpoch) await load(1, true);
+    if (token === detailEpoch) announce("HOTP 验证码已生成");
   } catch (value) {
-    if (value instanceof ApiError && value.status === 401) return logout();
+    if (token !== detailEpoch) return;
+    if (value instanceof ApiError && (value.status === 401 || value.code.startsWith("GROUP_") || value.code === "VAULT_CHANGED")) return handleError(value);
     if (value instanceof ApiError && (
       value.code === "PRIVACY_PASSWORD_INVALID"
       || value.code === "PRIVACY_PASSWORD_REQUIRED"
       || value.code === "PRIVACY_RATE_LIMITED"
     )) {
-      if (selectedId.value === item.id) {
+      if (token === detailEpoch && selectedId.value === item.id) {
         clearSecretData();
         clearPrivacyKey();
         privacyError.value = value.message;
@@ -606,41 +606,6 @@ async function openEdit(item: VaultItem) {
   formOpen.value = true;
 }
 
-async function toggleFavorite(item: VaultItem) {
-  try {
-    await api(`/api/items/${item.id}/favorite`, { method: "PATCH", body: JSON.stringify({ favorite: !item.favorite }) });
-    item.favorite = !item.favorite;
-  } catch (value) { showError(value); }
-}
-
-function removeItem(item: VaultItem) {
-  dialog.warning({
-    title: trashFilter.value ? "永久删除密钥" : "移入回收站",
-    content: trashFilter.value ? "删除后无法恢复。" : `确认将“${item.name}”移入回收站？`,
-    positiveText: trashFilter.value ? "永久删除" : "移入回收站",
-    negativeText: "取消",
-    positiveButtonProps: { type: "error" },
-    onPositiveClick: async () => {
-      try {
-        await api(trashFilter.value ? `/api/items/${item.id}/permanent` : `/api/items/${item.id}`, { method: "DELETE" });
-        announce(trashFilter.value ? "密钥已永久删除" : "密钥已移入回收站");
-        selectedId.value = "";
-        clearSecretData();
-        clearPrivacyKey();
-        await reloadFirstPage();
-      } catch (value) { showError(value); }
-    },
-  });
-}
-
-async function restoreItem(item: VaultItem) {
-  try {
-    await api(`/api/items/${item.id}/restore`, { method: "POST" });
-    announce("密钥已恢复");
-    await reloadFirstPage();
-  } catch (value) { showError(value); }
-}
-
 function generateField(fieldId: string) {
   form.fields[fieldId] = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(24)));
   announce("已生成新的随机值");
@@ -654,11 +619,38 @@ function clearFormFields() {
   form.privacyPassword = "";
   form.privacyPasswordConfirm = "";
 }
-function chooseCategory(category: string) { categoryFilter.value = category; trashFilter.value = false; filtersOpen.value = false; }
 function closeDetail() {
+  detailEpoch++;
   selectedId.value = "";
+  formOpen.value = false;
+  moving.value = groupEditor.value = undefined;
   clearSecretData();
   clearPrivacyKey();
+  resetForm();
+}
+
+function closeOnEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.defaultPrevented || busy.value || challenge.value || moving.value
+    || backupOpen.value || groupEditor.value || formOpen.value || document.querySelector(".n-dialog, .n-base-select-menu")) return;
+  if (selection.value.itemIds.length || selection.value.groupIds.length) selection.value = emptySelection();
+  else if (selectedId.value) closeDetail();
+}
+
+function handlePopState() {
+  if (formOpen.value || backupOpen.value || groupEditor.value || moving.value || challenge.value) {
+    formOpen.value = false; backupOpen.value = false; groupEditor.value = undefined; moving.value = undefined; respond();
+  } else if (selectedId.value) closeDetail();
+  else if (groupId.value) void navigate(current.value?.parentId ?? null);
+}
+function clearEphemeral() {
+  closeDetail();
+  selection.value = emptySelection();
+  vault.reset();
+}
+function afterImport(message: string) {
+  announce(message);
+  vault.reset();
+  void load();
 }
 
 watch(() => form.type, () => {
@@ -671,14 +663,24 @@ watch(
   syncDatabaseConnectionString,
 );
 
-onMounted(() => { void refreshSession().catch(showError); });
-onUnmounted(() => { window.clearTimeout(searchTimer); });
+onMounted(() => {
+  window.addEventListener("popstate", handlePopState);
+  window.addEventListener("pagehide", clearEphemeral);
+  document.addEventListener("keydown", closeOnEscape);
+  void refreshSession().catch(showError);
+});
+onUnmounted(() => {
+  window.removeEventListener("popstate", handlePopState);
+  window.removeEventListener("pagehide", clearEphemeral);
+  document.removeEventListener("keydown", closeOnEscape);
+  vault.reset();
+});
 </script>
 
 <template>
   <NConfigProvider :locale="zhCN" :theme-overrides="themeOverrides">
     <NGlobalStyle />
-    <NLayout class="app-root">
+    <div class="app-root">
       <NFlex v-if="!session" class="state-screen" vertical align="center" justify="center">
         <NSpin size="large" /><NText depth="3">正在读取部署状态</NText>
       </NFlex>
@@ -713,7 +715,6 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
         <NFlex class="login-brand" vertical>
           <BrandLockup />
           <NH1>密钥管理器</NH1>
-          <NP depth="3">集中管理部署密钥、证书和访问令牌。</NP>
         </NFlex>
         <NCard title="登录" class="login-card" :bordered="false">
           <NForm label-placement="top" @submit.prevent="login">
@@ -727,63 +728,63 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
         </NCard>
       </NFlex>
 
-      <template v-else>
-        <NLayoutHeader class="app-header" :class="{ 'detail-mode': selected }" bordered>
-          <NFlex class="app-header-inner" align="center" :wrap="false">
-            <BrandLockup compact />
-            <NInput v-model:value="query" clearable placeholder="搜索名称或服务商" aria-label="搜索密钥">
-              <template #prefix><NIcon><Search /></NIcon></template>
-            </NInput>
-            <NFlex class="header-actions" :wrap="false" :size="4">
-              <NButton class="mobile-filter" quaternary circle title="筛选分类" @click="filtersOpen = true">
-                <template #icon><NIcon><SlidersHorizontal /></NIcon></template>
-              </NButton>
-              <NButton quaternary circle title="加密备份" aria-label="加密备份" @click="backupOpen = true">
-                <template #icon><NIcon><DatabaseBackup /></NIcon></template>
-              </NButton>
-              <NButton quaternary circle title="退出登录" @click="logout">
-                <template #icon><NIcon><LogOut /></NIcon></template>
-              </NButton>
-              <NButton type="primary" class="add-button" aria-label="新建" @click="openCreate">
-                <template #icon><NIcon><Plus /></NIcon></template><NText class="add-label">新建</NText>
-              </NButton>
-            </NFlex>
-          </NFlex>
-        </NLayoutHeader>
-
-        <NLayout class="workspace" has-sider :class="{ 'detail-active': selected }">
-          <VaultListPane
-            :items="items" :selected-id="selectedId" :loading="loadingItems"
-            :query="query" :active-filters="activeFilters" :category-filter="categoryFilter"
-            :category-options="categoryFilterOptions" :view-mode="viewMode" :current-page="currentPage"
-            :next-cursor="nextCursor" :selected-ids="selectedItemIds" :batching="batchBusy"
-            @update:category-filter="categoryFilter = $event" @update:view-mode="viewMode = $event"
-            @select="selectItem" @toggle-selection="toggleSelection" @toggle-page-selection="togglePageSelection"
-            @batch="batchItems" @create="openCreate" @previous="previousPage" @next="nextPage"
-          />
-          <VaultDetailPane
-            :selected="selected" :trash="trashFilter" :secret-data="secretData"
-            :secret-loading="secretLoading" :secret-error="secretError" :copied-field="copiedField"
-            :privacy-error="privacyError" :privacy-busy="privacyBusy"
-            :otp-code="otpCode" :otp-busy="otpBusy"
-            @close="closeDetail" @favorite="toggleFavorite" @edit="openEdit"
-            @restore="restoreItem" @remove="removeItem" @retry="loadSecretData($event, true)" @copy="copyField"
-            @unlock="unlockPrivacy" @generate-otp="generateOtp" @error="showError"
-          />
-        </NLayout>
-      </template>
-
-      <NDrawer v-model:show="filtersOpen" placement="bottom" height="70vh">
-        <NDrawerContent title="分类筛选" closable>
-          <NFlex vertical>
-            <NButton
-              v-for="option in categoryFilterOptions" :key="option.value" block
-              :type="categoryFilter === option.value ? 'primary' : 'default'"
-              :secondary="categoryFilter !== option.value" @click="chooseCategory(option.value)"
-            >{{ option.label }}</NButton>
-          </NFlex>
-        </NDrawerContent>
-      </NDrawer>
+      <div v-else class="shell" :class="{ 'detail-active': selected }">
+        <header class="app-header">
+          <BrandLockup compact />
+          <NInput class="search-input" :value="query" :disabled="busy" clearable placeholder="搜索分组、密钥或服务商"
+            :input-props="{ 'aria-label': '搜索密钥', autocomplete: 'off' }" @update:value="filter({ query: $event })">
+            <template #prefix><NIcon><Search /></NIcon></template>
+          </NInput>
+          <div class="header-actions">
+            <button class="icon-btn" title="加密备份" aria-label="加密备份" :disabled="busy" @click="backupOpen = true"><DatabaseBackup /></button>
+            <button class="icon-btn" title="退出登录" aria-label="退出登录" @click="logout"><LogOut /></button>
+          </div>
+        </header>
+        <main class="workspace">
+          <aside class="sidebar" aria-label="分组导航" :inert="busy">
+            <div class="side-head"><strong>分组</strong><button class="icon-btn" aria-label="新建分组" title="新建分组" :disabled="!canWrite" @click="openGroupEditor()"><FolderPlus /></button></div>
+            <button class="root-nav" :class="{ active: !groupId }" @click="navigate(null)"><ShieldCheck :size="17" />根目录</button>
+            <div class="tree" role="tree" aria-label="分组">
+              <GroupTree :parent-id="null" :branches="branches" :active="groupId" :expanded="expanded" :unlocked="unlocked"
+                @toggle="vault.toggle" @open="navigate($event.id)" @lock="navigate($event.parentId)" />
+            </div>
+          </aside>
+          <section class="page">
+            <div class="pane-head">
+              <nav ref="crumbs" class="crumbs" aria-label="分组路径">
+                <button :disabled="busy" @click="navigate(null)">根目录</button>
+                <template v-for="node in trail" :key="node.id">
+                  <ChevronRight :size="15" />
+                  <button :disabled="busy" :title="node.name" @click="navigate(node.id)">{{ node.name }}</button>
+                </template>
+              </nav>
+              <button v-if="mode !== 'trash'" class="icon-btn" title="新建子分组" aria-label="新建子分组" :disabled="!canWrite" @click="openGroupEditor()"><FolderPlus /></button>
+              <button v-if="mode !== 'trash'" class="primary-btn" aria-label="新建密钥" :disabled="!canWrite" @click="openCreate"><Plus :size="17" />新建密钥</button>
+            </div>
+            <VaultListPane :items="items" :groups="groups" :tree="tree" :current="current" :selected-id="selectedId" :loading="loading" :load-error="loadError"
+              :query="query" :category-filter="category" :category-options="categoryFilterOptions" :view-mode="mode"
+              :current-page="page" :next-cursor="nextCursor" v-model:selection="selection" :batching="busy"
+              @update:category-filter="filter({ category: $event })" @update:view-mode="filter({ mode: $event })"
+              @select="selectItem" @open="navigate" @edit="openGroupEditor" @batch="batch" @create="openCreate" @retry="load()"
+              @previous="load(page - 1)" @next="load(page + 1)" />
+          </section>
+          <aside class="panel" role="region" aria-label="密钥详情" :inert="!selected" :aria-hidden="!selected">
+            <div class="panel-inner">
+              <VaultDetailPane v-if="selected" :key="selected.id" :selected="selected" :trash="mode === 'trash'" :busy="busy || loading"
+                :secret-data="secretData" :secret-loading="secretLoading" :secret-error="secretError" :copied-field="copiedField"
+                :privacy-error="privacyError" :privacy-busy="privacyBusy" :otp-code="otpCode" :otp-busy="otpBusy"
+                @close="closeDetail" @action="itemAction" @edit="openEdit" @retry="loadSecretData($event, true)" @copy="copyField"
+                @unlock="unlockPrivacy" @generate-otp="generateOtp" @error="showError" />
+            </div>
+          </aside>
+        </main>
+      </div>
+      <GroupEditor v-if="groupEditor" :group="groupEditor.group" :parent="current?.name ?? '根目录'" :busy="saving" :error="groupError"
+        @close="groupEditor = undefined" @save="saveGroup" />
+      <MoveDialog v-if="moving" :source="moving" :items="items" :revision="revision" :tree="tree" :keys="keys" :busy="batchBusy" :authorize="vault.authorized"
+        @submit="(target, access) => moving && executeBatch('move', moving, target, access)" @close="moving = undefined"
+        @error="moving = undefined; handleError($event)" />
+      <GroupPassword :challenge="challenge" @answer="respond" />
 
       <VaultEditorModal
         v-model:show="formOpen" :form="form" :template="formTemplate"
@@ -795,9 +796,9 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
       <BackupDialog
         v-model:show="backupOpen"
         @notify="announce"
-        @error="showError"
-        @imported="(message) => { announce(message); void reloadFirstPage(); }"
+        @error="handleError"
+        @imported="afterImport"
       />
-    </NLayout>
+    </div>
   </NConfigProvider>
 </template>

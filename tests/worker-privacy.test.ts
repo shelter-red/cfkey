@@ -84,7 +84,7 @@ function createDatabase(onInsert: (values: unknown[]) => void): D1Database {
           return statement;
         },
         run: async () => ({ success: true, meta: {} }),
-        first: async () => null,
+        first: async () => sql.includes('vault_clock') ? { revision: 1 } : null,
         all: async () => ({ results: [] }),
       };
       return statement;
@@ -411,9 +411,10 @@ describe("privacy and encrypted backup", () => {
       category: "other.generic", tags_json: "[]", favorite: 0, deleted_at: null, created_at: 1, updated_at: 2,
     };
     const db = {
-      prepare: () => ({
+      prepare: (sql: string) => ({
         bind() { return this; },
-        all: async () => ({ results: [metadataRow] }),
+        first: async () => ({ revision: 1 }),
+        all: async () => ({ results: sql.includes('WITH RECURSIVE active') ? [] : [metadataRow] }),
       }),
     } as unknown as D1Database;
     sessionToken = await token();
@@ -428,7 +429,7 @@ describe("privacy and encrypted backup", () => {
     const text = await response.text();
     expect(text).not.toContain("SUPER_SECRET_MARKER");
     const file = JSON.parse(text) as BackupFile;
-    expect(file.version).toBe(2);
+    expect(file.version).toBe(3);
     const payload = await decryptBackupPayload(key, file.iv, file.ciphertext) as BackupPayload;
     expect(payload.items).toHaveLength(1);
     expect(payload.items[0].privacy).toEqual(envelope);
@@ -490,7 +491,7 @@ describe("privacy and encrypted backup", () => {
         secretData,
       }],
     };
-    const artifact = await encryptBackupPayload(backupKey, payload);
+    const artifact = await encryptBackupPayload(backupKey, payload, 1);
     const file = { ...createBackupFile(artifact, { salt: bytesToBase64Url(salt), iterations: BACKUP_MIN_ITERATIONS, itemCount: 1 }), version: 1 } as BackupFile;
     let inserted: unknown[] = [];
     activeDb = createDatabase((values) => { inserted = values; });

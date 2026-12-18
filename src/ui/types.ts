@@ -29,6 +29,7 @@ export type ImportSample = { name: string; type: string; conflict: boolean };
 
 export type ImportPreview = {
   itemCount: number;
+  groupCount: number;
   conflicting: number;
   sample: ImportSample[];
 };

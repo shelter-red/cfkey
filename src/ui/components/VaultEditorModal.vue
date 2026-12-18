@@ -211,12 +211,12 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
     preset="card"
     :title="form.id ? '编辑密钥' : '新建密钥'"
     class="form-modal"
-    :mask-closable="false"
+    :mask-closable="false" :close-on-esc="!saving" :closable="!saving"
     @update:show="close"
     @after-leave="attempted = false; emit('closed')"
   >
     <NForm class="editor-form" :model="form" label-placement="top" @submit.prevent="submit">
-      <NGrid cols="1 820:2" responsive="self" :x-gap="16">
+      <NGrid cols="1 620:2" responsive="self" :x-gap="16">
         <NFormItemGi label="名称" required :validation-status="attempted && !form.name.trim() ? 'error' : undefined" :feedback="attempted && !form.name.trim() ? '请输入名称' : undefined">
           <NInput v-model:value="form.name" maxlength="160" />
         </NFormItemGi>
@@ -241,13 +241,12 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
             @update:value="setProvider"
           />
         </NFormItemGi>
-        <NFormItemGi label="标签" span="1 820:2"><NInput v-model:value="form.tags" placeholder="使用逗号分隔" /></NFormItemGi>
+        <NFormItemGi label="标签"><NInput v-model:value="form.tags" placeholder="使用逗号分隔" /></NFormItemGi>
       </NGrid>
 
       <NDivider title-placement="left">
         <NFlex align="baseline" :size="8">
           <NText strong>{{ template.name }}</NText>
-          <NText depth="3">{{ template.description }}</NText>
         </NFlex>
       </NDivider>
 
@@ -267,10 +266,11 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
         </NFlex>
       </NFormItem>
 
-      <NFlex vertical class="field-stack">
+      <div class="field-stack">
         <NFormItem
           v-for="field in visibleFields"
           :key="field.id"
+          :class="{ wide: field.kind === 'textarea' || field.kind === 'mnemonic' }"
           :label="field.label"
           :required="field.required"
           :validation-status="fieldError(field) ? 'error' : undefined"
@@ -322,9 +322,9 @@ async function importField(field: SecretFieldDefinition, fileInfo: UploadFileInf
             </NFlex>
           </NFlex>
         </NFormItem>
-      </NFlex>
+      </div>
       <NFormItem label="备注">
-        <NInput v-model:value="form.notes" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" />
+        <NInput v-model:value="form.notes" type="textarea" :autosize="{ minRows: 2, maxRows: 8 }" />
       </NFormItem>
 
       <NFlex class="privacy-section" vertical :size="8">

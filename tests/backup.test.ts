@@ -73,6 +73,22 @@ describe("backup encryption", () => {
     expect(await decryptBackupPayload(key, artifact.iv, artifact.ciphertext)).toEqual(protectedPayload);
   });
 
+  it.each([1, 2] as const)("reads original v%i ciphertext, but prevents v3 relabeling", async (version) => {
+    const key = await keyFrom("legacy");
+    const iv = new Uint8Array(12).fill(5);
+    // Deliberately independent of the current writer: the two older formats shared this AAD.
+    const archived = await crypto.subtle.encrypt({
+      name: "AES-GCM", iv, additionalData: new TextEncoder().encode("cfkey:backup:v1"),
+    }, key, new TextEncoder().encode(JSON.stringify(payload)));
+    const ciphertext = bytesToBase64Url(new Uint8Array(archived));
+    expect(validateBackupPayload(await decryptBackupPayload(key, bytesToBase64Url(iv), ciphertext, version), version)).toEqual(payload);
+    await expect(decryptBackupPayload(key, bytesToBase64Url(iv), ciphertext, 3)).rejects.toThrow("BACKUP_DECRYPT_FAILED");
+    const current = await encryptBackupPayload(key, payload);
+    await expect(decryptBackupPayload(key, current.iv, current.ciphertext, version)).rejects.toThrow("BACKUP_DECRYPT_FAILED");
+    expect(() => validateBackupPayload({ ...payload, groups: [] }, version)).toThrow("BACKUP_PAYLOAD_INVALID");
+    expect(() => validateBackupPayload({ ...payload, groupedItems: [] }, version)).toThrow("BACKUP_PAYLOAD_INVALID");
+  });
+
   it("reimports an exported worker key", async () => {
     const key = await keyFrom("shared password");
     const raw = await exportBackupKey(key);
@@ -123,9 +139,23 @@ describe("backup envelope", () => {
     const file = validFile();
     expect(() => parseBackupFile({ ...file, format: "other" })).toThrow("BACKUP_FILE_INVALID");
     expect(parseBackupFile({ ...file, version: 1 }).version).toBe(1);
-    expect(() => parseBackupFile({ ...file, version: 3 })).toThrow("BACKUP_FILE_INVALID");
+    expect(parseBackupFile({ ...file, version: 2 }).version).toBe(2);
+    expect(file.version).toBe(3);
+    expect(() => parseBackupFile({ ...file, version: 4 })).toThrow("BACKUP_FILE_INVALID");
     expect(() => parseBackupFile({ ...file, cipher: "AES-128-GCM" })).toThrow("BACKUP_FILE_INVALID");
     expect(() => parseBackupFile({ ...file, kdf: { ...file.kdf, name: "scrypt" } })).toThrow("BACKUP_FILE_INVALID");
+  });
+
+  it("rejects malformed base64url, IV, salt, short GCM tags and invalid counts", () => {
+    const file = validFile();
+    for (const bad of [
+      { iv: file.iv.slice(1) }, { iv: file.iv + "x" }, { ciphertext: "A".repeat(22) },
+      { ciphertext: "A".repeat(25) }, { ciphertext: "A".repeat(23) + "=" },
+      { kdf: { ...file.kdf, salt: file.kdf.salt.slice(1) } },
+      { kdf: { ...file.kdf, salt: file.kdf.salt.slice(0, -1) + "B" } },
+      { itemCount: -1 }, { itemCount: 0.5 }, { createdAt: NaN },
+    ]) expect(() => parseBackupFile({ ...file, ...bad })).toThrow("BACKUP_FILE_INVALID");
+    expect(() => parseBackupFile({ ...file, itemCount: 1001 })).toThrow("BACKUP_TOO_LARGE");
   });
 
   it("bounds the KDF iteration count", () => {
@@ -144,6 +174,12 @@ describe("backup payload limits", () => {
 
   it("caps the item count", () => {
     expect(() => validateBackupPayload({ items: Array.from({ length: 1_001 }, () => ({})) })).toThrow("BACKUP_TOO_LARGE");
+  });
+
+  it("bounds the aggregate row count and rejects malformed optional arrays", () => {
+    expect(() => validateBackupPayload({ ...payload, groups: Array(500), groupedItems: Array(500) })).toThrow("BACKUP_TOO_LARGE");
+    expect(() => validateBackupPayload({ ...payload, groups: null })).toThrow("BACKUP_PAYLOAD_INVALID");
+    expect(() => validateBackupPayload({ ...payload, groupedItems: {} })).toThrow("BACKUP_PAYLOAD_INVALID");
   });
 
   it("measures the encoded size", () => {

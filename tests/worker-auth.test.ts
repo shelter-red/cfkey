@@ -463,8 +463,9 @@ describe("encrypted backup endpoints", () => {
         statements.push(sql);
         const statement = {
           bind: (..._values: unknown[]) => statement,
-          first: async () => null,
-          all: async () => (sql.includes("SELECT id FROM vault_item") ? { results: existing.map((id) => ({ id })) } : { results: rows }),
+          first: async () => sql.includes('vault_clock') ? { revision: 1 } : null,
+          all: async () => sql.includes('WITH RECURSIVE active') || sql.includes('group_id IS NOT NULL') ? { results: [] }
+            : (sql.includes("SELECT id FROM vault_item") ? { results: existing.map((id) => ({ id })) } : { results: rows }),
           run: async () => ({ success: true, meta: {} }),
         };
         return statement;

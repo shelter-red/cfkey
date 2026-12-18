@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { ArrowLeft, Check, Copy, Lock, Pencil, RotateCcw, Star, Trash2 } from "@lucide/vue";
+import { ArrowLeft, Check, Copy, FolderInput, Lock, Pencil, RotateCcw, Star, Trash2, X } from "@lucide/vue";
 import {
-  NAlert, NButton, NCard, NCode, NEmpty, NFlex, NForm, NFormItem, NGi, NGrid, NH3,
-  NIcon, NInput, NLayoutContent, NList, NListItem, NP, NPageHeader, NSpin,
+  NAlert, NButton, NCard, NCode, NEmpty, NFlex, NForm, NFormItem,
+  NIcon, NInput, NList, NListItem, NP, NSpin,
   NTag, NText,
 } from "naive-ui";
 import { categoryPath } from "@shared/classification";
 import { TEMPLATE_BY_ID } from "@shared/templates";
 import type { SecretFieldDefinition, VaultItem, VaultSecretData } from "@shared/types";
+import type { BatchAction } from "../vault";
 import { formatShortDate } from "../format";
 import MnemonicViewer from "./MnemonicViewer.vue";
 import OtpViewer from "./OtpViewer.vue";
@@ -16,6 +17,7 @@ import OtpViewer from "./OtpViewer.vue";
 const props = defineProps<{
   selected: VaultItem | null;
   trash: boolean;
+  busy: boolean;
   secretData: VaultSecretData | null;
   secretLoading: boolean;
   secretError: string;
@@ -28,10 +30,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  favorite: [item: VaultItem];
+  action: [action: BatchAction, item: VaultItem];
   edit: [item: VaultItem];
-  restore: [item: VaultItem];
-  remove: [item: VaultItem];
   retry: [item: VaultItem];
   unlock: [password: string];
   copy: [fieldId: string];
@@ -57,56 +57,25 @@ function submitPrivacy() {
 </script>
 
 <template>
-  <NLayoutContent class="detail-pane">
-    <NEmpty v-if="!selected" description="选择一条密钥查看详情" class="detail-empty" />
-    <template v-else>
-      <NButton class="mobile-back" quaternary @click="emit('close')">
-        <template #icon><NIcon><ArrowLeft /></NIcon></template>返回列表
-      </NButton>
-      <NPageHeader :title="selected.name" :subtitle="TEMPLATE_BY_ID.get(selected.type)?.description" class="detail-header">
-        <template #extra>
-          <NFlex :wrap="false" :size="4">
-            <NButton quaternary circle :title="selected.favorite ? '取消收藏' : '收藏'" @click="emit('favorite', selected)">
-              <template #icon><NIcon :color="selected.favorite ? '#b68221' : undefined"><Star /></NIcon></template>
-            </NButton>
-            <NButton v-if="!trash" quaternary circle title="编辑" :disabled="secretLoading || Boolean(selected.privacy && !secretData)" @click="emit('edit', selected)">
-              <template #icon><NIcon><Pencil /></NIcon></template>
-            </NButton>
-            <NButton v-if="trash" quaternary circle title="恢复" @click="emit('restore', selected)">
-              <template #icon><NIcon><RotateCcw /></NIcon></template>
-            </NButton>
-            <NButton quaternary circle type="error" :title="trash ? '永久删除' : '移入回收站'" @click="emit('remove', selected)">
-              <template #icon><NIcon><Trash2 /></NIcon></template>
-            </NButton>
-          </NFlex>
-        </template>
-      </NPageHeader>
-
-      <NGrid cols="1 820:3" responsive="self" class="metadata-grid">
-        <NGi>
-          <NFlex class="metadata-cell" vertical :size="4">
-            <NText depth="3" class="metadata-label">服务商</NText>
-            <NText strong class="metadata-value">{{ selected.provider || "未填写" }}</NText>
-          </NFlex>
-        </NGi>
-        <NGi>
-          <NFlex class="metadata-cell" vertical :size="4">
-            <NText depth="3" class="metadata-label">分类</NText>
-            <NText strong class="metadata-value">{{ categoryPath(selected.category, selected.type) }}</NText>
-          </NFlex>
-        </NGi>
-        <NGi>
-          <NFlex class="metadata-cell" vertical :size="4">
-            <NText depth="3" class="metadata-label">更新时间</NText>
-            <NText strong class="metadata-value">{{ formatShortDate(selected.updatedAt) }}</NText>
-          </NFlex>
-        </NGi>
-      </NGrid>
-
+  <section v-if="selected" class="detail-pane">
+      <div class="detail-actions">
+        <button class="icon-btn mobile-back" aria-label="返回列表" @click="emit('close')"><ArrowLeft /></button>
+        <button v-if="!trash" class="icon-btn" :disabled="busy" :class="{ star: selected.favorite }" :title="selected.favorite ? '取消收藏' : '收藏'"
+          :aria-label="selected.favorite ? '取消收藏' : '收藏'" @click="emit('action', 'favorite', selected)"><Star :fill="selected.favorite ? 'currentColor' : 'none'" /></button>
+        <button v-if="!trash" class="icon-btn" title="移动" aria-label="移动" :disabled="busy" @click="emit('action', 'move', selected)"><FolderInput /></button>
+        <button v-if="!trash" class="icon-btn" title="编辑" aria-label="编辑" :disabled="busy || !secretData" @click="emit('edit', selected)"><Pencil /></button>
+        <button v-if="trash" class="icon-btn" title="恢复" aria-label="恢复" :disabled="busy" @click="emit('action', 'restore', selected)"><RotateCcw /></button>
+        <button class="icon-btn danger" :title="trash ? '永久删除' : '移入回收站'" :aria-label="trash ? '永久删除' : '移入回收站'" :disabled="busy"
+          @click="emit('action', trash ? 'permanent' : 'trash', selected)"><Trash2 /></button>
+        <button class="icon-btn close-detail" title="关闭" aria-label="关闭" @click="emit('close')"><X /></button>
+      </div>
+      <div class="detail-header">
+        <h2>{{ selected.name }}</h2>
+        <div class="detail-meta">{{ categoryPath(selected.category, selected.type) }}<template v-if="selected.provider"> · {{ selected.provider }}</template></div>
+        <div class="detail-date">更新于 {{ formatShortDate(selected.updatedAt) }}</div>
+      </div>
       <NFlex class="secret-section" vertical :size="14">
-        <NH3>密钥内容</NH3>
-        <NEmpty v-if="trash" description="恢复后可查看密钥内容" class="secret-state" />
-        <NFlex v-else-if="secretLoading" class="secret-state" vertical align="center" justify="center">
+        <NFlex v-if="secretLoading" class="secret-state" vertical align="center" justify="center">
           <NSpin />
           <NText depth="3">正在解密</NText>
         </NFlex>
@@ -140,7 +109,7 @@ function submitPrivacy() {
           v-else-if="secretData && selected.type === 'two-factor'"
           :fields="secretData.fields"
           :hotp-code="otpCode"
-          :hotp-busy="otpBusy"
+          :hotp-busy="otpBusy || busy"
           :read-only="trash"
           @generate="emit('generateOtp', selected)"
           @error="emit('error', $event)"
@@ -174,6 +143,5 @@ function submitPrivacy() {
           <NTag v-for="tag in selected.tags" :key="tag" size="small" :bordered="false">{{ tag }}</NTag>
         </NFlex>
       </NFlex>
-    </template>
-  </NLayoutContent>
+  </section>
 </template>

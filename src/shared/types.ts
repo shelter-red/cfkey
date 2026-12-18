@@ -54,6 +54,7 @@ export type PrivacyUpdate = {
 };
 
 export type VaultItem = {
+  groupId?: string | null;
   id: string;
   name: string;
   type: string;
@@ -73,6 +74,9 @@ export type VaultItemPage = {
 };
 
 export type ItemInput = {
+  groupId?: string | null;
+  keys?: Record<string, string>;
+  revision?: number;
   name: string;
   type: string;
   provider?: string;
