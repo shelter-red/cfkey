@@ -11,6 +11,19 @@ describe("secret templates", () => {
     expect(template?.fields.find((field) => field.id === "counter")?.visibleWhen).toEqual({ fieldId: "mode", value: "hotp" });
   });
 
+  it("provides a WeChat Official Account credential template", () => {
+    const template = TEMPLATE_BY_ID.get("wechat-official-account");
+    expect(template?.name).toBe("微信公众号");
+    expect(template?.fields).toEqual([
+      expect.objectContaining({
+        id: "appId", label: "APPID", kind: "text", required: true, sensitive: true, copyable: true,
+      }),
+      expect.objectContaining({
+        id: "secret", label: "SECRET", kind: "password", required: true, sensitive: true, copyable: true,
+      }),
+    ]);
+  });
+
   it("provides an object storage credential template", () => {
     const template = TEMPLATE_BY_ID.get("object-storage");
     expect(template?.name).toBe("对象存储");

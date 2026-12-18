@@ -47,6 +47,20 @@ describe("classification tree", () => {
     expect(providerOptionsForCategory("devops.registry").map((item) => item.value)).not.toContain("SendGrid");
   });
 
+  it("maps WeChat Official Account credentials to the account classification", () => {
+    expect(defaultCategoryForType("wechat-official-account")).toBe("account.wechat-official-account");
+    expect(categoryPath("account.wechat-official-account", "wechat-official-account")).toBe("账号与登录 / 微信公众号");
+    const accountOptions = createClassificationOptions("wechat-official-account");
+    expect(accountOptions).toEqual([{
+      label: "账号与登录",
+      value: "account",
+      children: [{ label: "微信公众号", value: "account.wechat-official-account" }],
+    }]);
+    expect(providerOptionsForCategory("account.wechat-official-account").map((item) => item.value)).toEqual([
+      "微信公众平台", "微信公众号", "自建", "通用", "其他",
+    ]);
+  });
+
   it("derives file-transfer and mail protocols from the selected leaf", () => {
     expect(fieldDefaultsForCategory("server.ftp")).toEqual({ protocol: "FTP" });
     expect(fieldDefaultsForCategory("server.ftps")).toEqual({ protocol: "FTPS" });

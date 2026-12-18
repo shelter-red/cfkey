@@ -131,6 +131,14 @@ function validateInput(payload: ItemInput, requireSecret: boolean) {
   if (payload.secretData && (!validSecret || jsonSize(payload.secretData) > MAX_SECRET_BYTES)) {
     throw new Error("ITEM_SECRET_TOO_LARGE");
   }
+  if (validSecret) {
+    const missingRequired = TEMPLATE_BY_ID.get(type)?.fields.some((field) => {
+      if (!field.required || field.hidden) return false;
+      if (field.visibleWhen && payload.secretData!.fields[field.visibleWhen.fieldId] !== field.visibleWhen.value) return false;
+      return !payload.secretData!.fields[field.id]?.trim();
+    });
+    if (missingRequired) throw new Error("ITEM_SECRET_REQUIRED");
+  }
 
   let secretData = validSecret ? payload.secretData : undefined;
   if (secretData && type === "two-factor") secretData = validateOtpSecretData(secretData);

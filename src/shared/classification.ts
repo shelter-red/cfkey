@@ -439,6 +439,14 @@ export const CLASSIFICATION_TREE: ClassificationGroup[] = [
           option("Cloudflare"), option("AWS"), option("阿里云"), option("腾讯云"),
         ]),
       },
+      {
+        id: "account.wechat-official-account",
+        label: "微信公众号",
+        templateId: "wechat-official-account",
+        providers: withDefaultProviders([
+          option("微信公众平台"), option("微信公众号"), option("自建"),
+        ]),
+      },
     ],
   },
   {
@@ -478,6 +486,7 @@ const DEFAULT_CATEGORY_BY_TYPE: Record<string, string> = {
   "api-key": "development.api-key",
   login: "account.login",
   "two-factor": "account.two-factor",
+  "wechat-official-account": "account.wechat-official-account",
   database: "database.legacy",
   "object-storage": "cloud.object-storage",
   ssh: "cloud.ssh",

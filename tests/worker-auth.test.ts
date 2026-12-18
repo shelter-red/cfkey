@@ -223,6 +223,71 @@ describe("stateless authentication", () => {
     expect(decrypted.data.fields.engine).toBe("postgresql");
   });
 
+  it("creates and encrypts a WeChat Official Account credential", async () => {
+    let insertValues: unknown[] = [];
+    const db = {
+      prepare(sql: string) {
+        const statement = {
+          bind: (...values: unknown[]) => {
+            if (sql.includes("INSERT INTO vault_item")) insertValues = values;
+            return statement;
+          },
+          run: async () => ({ success: true, meta: {} }),
+          first: async () => null,
+          all: async () => ({ results: [] }),
+        };
+        return statement;
+      },
+      batch: async () => [],
+    } as unknown as D1Database;
+    const token = await createSignedToken(env.SESSION_SECRET, 60);
+    const response = await app.request(url("/api/items"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Official account",
+        type: "wechat-official-account",
+        category: "account.wechat-official-account",
+        provider: "微信公众平台",
+        secretData: {
+          fields: { appId: "wx-test-appid", secret: "test-secret" },
+          notes: "",
+        },
+      }),
+    }, { ...env, DB: db });
+
+    expect(response.status).toBe(201);
+    expect(insertValues[3]).toBe("wechat-official-account");
+    expect(insertValues[6]).toBe("account.wechat-official-account");
+    const decrypted = await decryptSecretData(
+      [env.VAULT_MASTER_SECRET],
+      insertValues[0] as string,
+      "wechat-official-account",
+      insertValues[9] as string,
+      insertValues[10] as string,
+      insertValues[11] as number,
+    );
+    expect(decrypted.data).toEqual({ fields: { appId: "wx-test-appid", secret: "test-secret" }, notes: "" });
+  });
+
+  it("rejects a WeChat Official Account credential without its required fields", async () => {
+    const db = { prepare() { throw new Error("MUST_NOT_READ_D1"); } } as unknown as D1Database;
+    const token = await createSignedToken(env.SESSION_SECRET, 60);
+    const response = await app.request(url("/api/items"), {
+      method: "POST",
+      headers: { cookie: `cfkey_session=${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Incomplete official account",
+        type: "wechat-official-account",
+        category: "account.wechat-official-account",
+        secretData: { fields: { appId: "wx-test-appid" }, notes: "" },
+      }),
+    }, { ...env, DB: db });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "ITEM_SECRET_REQUIRED" });
+  });
+
   it("updates an existing item across templates and re-encrypts with the new type", async () => {
     let updateValues: unknown[] = [];
     const db = {

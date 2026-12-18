@@ -56,6 +56,15 @@ export const SECRET_TEMPLATES: SecretTemplate[] = [
     ],
   },
   {
+    id: "wechat-official-account",
+    name: "微信公众号",
+    description: "微信公众号开发凭据",
+    fields: [
+      { id: "appId", label: "APPID", kind: "text", required: true, sensitive: true, copyable: true },
+      { id: "secret", label: "SECRET", kind: "password", required: true, sensitive: true, copyable: true },
+    ],
+  },
+  {
     id: "database",
     name: "数据库",
     description: "数据库连接地址、账号和密码",
