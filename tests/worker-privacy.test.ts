@@ -173,7 +173,7 @@ describe("privacy item writes", () => {
         name: "工资卡",
         type: "bank-card",
         category: "finance.bank-card",
-        secretData,
+        secretData: { fields: { cardNumber: "6222000000000000", secret: "SUPER_SECRET_MARKER" }, notes: "private note" },
         privacy: { enabled: true, key, salt: defaultSalt, iterations },
       }),
     }, { ...env, DB: activeDb });
@@ -187,7 +187,10 @@ describe("privacy item writes", () => {
     const unwrapped = await decryptPrivacyEnvelope(
       [env.VAULT_MASTER_SECRET], id, "bank-card", inserted[9] as string, inserted[10] as string, inserted[11] as number,
     );
-    expect(await decryptPrivacySecret(key, "bank-card", unwrapped.envelope)).toEqual(secretData);
+    expect(await decryptPrivacySecret(key, "bank-card", unwrapped.envelope)).toEqual({
+      fields: { cardNumber: "6222000000000000", secret: "SUPER_SECRET_MARKER" },
+      notes: "private note",
+    });
   });
 
   it("keeps the same password while changing the item type", async () => {
