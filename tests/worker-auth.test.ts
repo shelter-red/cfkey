@@ -105,6 +105,8 @@ describe("stateless authentication", () => {
       category: "",
       tags_json: "[]",
       favorite: 0,
+      privacy_salt: null,
+      privacy_iterations: null,
       ciphertext: encrypted.ciphertext,
       encryption_iv: encrypted.iv,
       encryption_version: encrypted.version,
@@ -152,6 +154,8 @@ describe("stateless authentication", () => {
       category: "",
       tags_json: "[]",
       favorite: 0,
+      privacy_salt: null,
+      privacy_iterations: null,
       ciphertext: encrypted.ciphertext,
       encryption_iv: encrypted.iv,
       encryption_version: encrypted.version,
@@ -298,7 +302,12 @@ describe("stateless authentication", () => {
             return statement;
           },
           run: async () => ({ success: true, meta: { changes: 1 } }),
-          first: async () => null,
+          first: async () => sql.includes("SELECT id, type, privacy_salt")
+            ? {
+              id: "item-1", type: "ftp", privacy_salt: null, privacy_iterations: null,
+              ciphertext: "", encryption_iv: "", encryption_version: 1,
+            }
+            : null,
           all: async () => ({ results: [] }),
         };
         return statement;
@@ -351,6 +360,8 @@ describe("stateless authentication", () => {
       category: "",
       tags_json: "[]",
       favorite: 0,
+      privacy_salt: null,
+      privacy_iterations: null,
       ciphertext: "",
       encryption_iv: "",
       encryption_version: 1,
@@ -510,6 +521,8 @@ describe("encrypted backup endpoints", () => {
       category: "",
       tags_json: "[]",
       favorite: 0,
+      privacy_salt: null,
+      privacy_iterations: null,
       ciphertext: encrypted.ciphertext,
       encryption_iv: encrypted.iv,
       encryption_version: encrypted.version,

@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ArrowLeft, Check, Copy, Pencil, RotateCcw, Star, Trash2 } from "@lucide/vue";
+import { ref, watch } from "vue";
+import { ArrowLeft, Check, Copy, Lock, Pencil, RotateCcw, Star, Trash2 } from "@lucide/vue";
 import {
-  NAlert, NButton, NCard, NCode, NEmpty, NFlex, NGi, NGrid, NH3,
-  NIcon, NLayoutContent, NList, NListItem, NP, NPageHeader, NSpin,
+  NAlert, NButton, NCard, NCode, NEmpty, NFlex, NForm, NFormItem, NGi, NGrid, NH3,
+  NIcon, NInput, NLayoutContent, NList, NListItem, NP, NPageHeader, NSpin,
   NTag, NText,
 } from "naive-ui";
 import { categoryPath } from "@shared/classification";
@@ -18,6 +19,8 @@ const props = defineProps<{
   secretData: VaultSecretData | null;
   secretLoading: boolean;
   secretError: string;
+  privacyError: string;
+  privacyBusy: boolean;
   copiedField: string;
   otpCode: string;
   otpBusy: boolean;
@@ -30,6 +33,7 @@ const emit = defineEmits<{
   restore: [item: VaultItem];
   remove: [item: VaultItem];
   retry: [item: VaultItem];
+  unlock: [password: string];
   copy: [fieldId: string];
   error: [value: unknown];
   generateOtp: [item: VaultItem];
@@ -40,6 +44,15 @@ function visibleFields(item: VaultItem): SecretFieldDefinition[] {
   return template?.fields.filter((field) => !field.hidden
     && (!field.visibleWhen || props.secretData?.fields[field.visibleWhen.fieldId] === field.visibleWhen.value)
     && Boolean(props.secretData?.fields[field.id])) ?? [];
+}
+
+const privacyPassword = ref("");
+watch(() => props.selected?.id, () => { privacyPassword.value = ""; });
+watch(() => props.secretData, (value) => { if (value) privacyPassword.value = ""; });
+
+function submitPrivacy() {
+  if (!privacyPassword.value || props.privacyBusy) return;
+  emit("unlock", privacyPassword.value);
 }
 </script>
 
@@ -56,7 +69,7 @@ function visibleFields(item: VaultItem): SecretFieldDefinition[] {
             <NButton quaternary circle :title="selected.favorite ? '取消收藏' : '收藏'" @click="emit('favorite', selected)">
               <template #icon><NIcon :color="selected.favorite ? '#b68221' : undefined"><Star /></NIcon></template>
             </NButton>
-            <NButton v-if="!trash" quaternary circle title="编辑" :disabled="secretLoading" @click="emit('edit', selected)">
+            <NButton v-if="!trash" quaternary circle title="编辑" :disabled="secretLoading || Boolean(selected.privacy && !secretData)" @click="emit('edit', selected)">
               <template #icon><NIcon><Pencil /></NIcon></template>
             </NButton>
             <NButton v-if="trash" quaternary circle title="恢复" @click="emit('restore', selected)">
@@ -103,6 +116,26 @@ function visibleFields(item: VaultItem): SecretFieldDefinition[] {
             <NButton size="small" @click="emit('retry', selected)">重新加载</NButton>
           </NFlex>
         </NAlert>
+        <NFlex v-else-if="secretData === null && selected.privacy" class="privacy-lock" vertical :size="12">
+          <NForm label-placement="top" @submit.prevent="submitPrivacy">
+            <NFormItem
+              label="隐私密码"
+              :validation-status="privacyError ? 'error' : undefined"
+              :feedback="privacyError || undefined"
+            >
+              <NInput
+                v-model:value="privacyPassword"
+                type="password"
+                show-password-on="click"
+                autofocus
+                :input-props="{ autocomplete: 'off', spellcheck: false, 'aria-label': '隐私密码' }"
+              />
+            </NFormItem>
+            <NButton type="primary" attr-type="submit" :loading="privacyBusy" :disabled="!privacyPassword || privacyBusy">
+              <template #icon><NIcon><Lock /></NIcon></template>解锁
+            </NButton>
+          </NForm>
+        </NFlex>
         <OtpViewer
           v-else-if="secretData && selected.type === 'two-factor'"
           :fields="secretData.fields"

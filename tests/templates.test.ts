@@ -99,4 +99,26 @@ describe("secret templates", () => {
       "password",
     ]);
   });
+  it("provides bank card, mailbox, SIM and Tonghuashun templates", () => {
+    expect(TEMPLATE_BY_ID.get("bank-card")?.fields.map((field) => field.id)).toEqual([
+      "cardNumber", "holderName", "reservedPhone", "expiry", "cvv",
+      "withdrawalPassword", "eBankingAccount", "eBankingPassword", "paymentPassword",
+      "branch", "usbKey",
+    ]);
+    expect(TEMPLATE_BY_ID.get("email")?.fields.map((field) => field.id)).toEqual([
+      "email", "password", "authCode", "loginUrl", "recoveryEmail", "recoveryPhone",
+    ]);
+    expect(TEMPLATE_BY_ID.get("sim-card")?.fields.map((field) => field.id)).toEqual([
+      "phoneNumber", "iccid", "imsi", "pin", "pin2", "puk", "puk2", "servicePassword", "region",
+    ]);
+    expect(TEMPLATE_BY_ID.get("tonghuashun")?.fields.map((field) => field.id)).toEqual([
+      "customerNumber", "oneCode", "shA", "szA", "shB", "szB", "bjStock", "hkStock",
+      "fundAccount", "otherAccounts", "loginAccount", "loginPassword", "tradePassword",
+      "fundPassword", "commPassword",
+    ]);
+    expect(TEMPLATE_BY_ID.get("bank-card")?.fields.find((field) => field.id === "withdrawalPassword")?.kind).toBe("password");
+    expect(TEMPLATE_BY_ID.get("email")?.fields.find((field) => field.id === "authCode")?.kind).toBe("password");
+    expect(TEMPLATE_BY_ID.get("sim-card")?.fields.find((field) => field.id === "puk")?.kind).toBe("password");
+    expect(TEMPLATE_BY_ID.get("tonghuashun")?.fields.find((field) => field.id === "tradePassword")?.kind).toBe("password");
+  });
 });

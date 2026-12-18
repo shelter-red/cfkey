@@ -9,8 +9,9 @@ import {
 } from "naive-ui";
 import { bytesToBase64Url } from "@shared/base64-url";
 import { REQUIRED_SECRET_NAMES } from "@shared/config";
+import { PRIVACY_KDF_ITERATIONS, createPrivacySalt, derivePrivacyKey } from "@shared/privacy";
 import { TEMPLATE_BY_ID } from "@shared/templates";
-import type { ItemInput, VaultItem, VaultItemPage, VaultSecretData } from "@shared/types";
+import type { ItemInput, PrivacyUpdate, VaultItem, VaultItemPage, VaultSecretData } from "@shared/types";
 import {
   CLASSIFICATION_FILTER_OPTIONS, CLASSIFICATION_LEAF_BY_ID, createClassificationOptions,
   databaseCategoryForEngine, databaseEngineForCategory, providerOptionsForCategory,
@@ -64,6 +65,9 @@ const secretData = ref<VaultSecretData | null>(null);
 const secretItemId = ref("");
 const secretLoading = ref(false);
 const secretError = ref("");
+const privacyKey = ref<{ itemId: string; key: string } | null>(null);
+const privacyError = ref("");
+const privacyBusy = ref(false);
 const otpCode = ref("");
 const otpBusy = ref(false);
 const selectedItemIds = ref<string[]>([]);
@@ -73,6 +77,7 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined;
 const emptyForm = (): FormState => ({
   id: "", name: "", type: "generic", provider: "", category: "other.generic",
   tags: "", favorite: false, fields: {}, notes: "",
+  privacyEnabled: false, originalPrivacy: false, privacyPassword: "", privacyPasswordConfirm: "",
 });
 const form = reactive<FormState>(emptyForm());
 const categoryFilterOptions = [{ label: "全部分类", value: "" }, ...CLASSIFICATION_FILTER_OPTIONS];
@@ -143,6 +148,7 @@ async function logout() {
   formOpen.value = false;
   backupOpen.value = false;
   clearSecretData();
+  clearPrivacyKey();
   clearFormFields();
   items.value = [];
   selectedId.value = "";
@@ -177,6 +183,7 @@ async function loadItems(page = 1, cursor: string | null = pageCursors.value[pag
     nextCursor.value = result.nextCursor;
     if (!items.value.some((item) => item.id === selectedId.value)) {
       clearSecretData();
+      clearPrivacyKey();
       selectedId.value = "";
     }
     const selectedItem = items.value.find((item) => item.id === selectedId.value);
@@ -215,7 +222,9 @@ watch([query, categoryFilter, favoriteFilter, trashFilter], () => {
 });
 
 function selectItem(item: VaultItem) {
+  if (selectedId.value !== item.id) clearPrivacyKey();
   selectedId.value = item.id;
+  clearSecretData();
   void loadSecretData(item);
 }
 
@@ -250,6 +259,7 @@ async function executeBatch(action: "trash" | "restore" | "permanent" | "favorit
     if (selectedId.value && ids.includes(selectedId.value)) {
       selectedId.value = "";
       clearSecretData();
+      clearPrivacyKey();
     }
     selectedItemIds.value = [];
     const labels = {
@@ -355,25 +365,63 @@ function syncDatabaseConnectionString() {
   if (value) form.fields.connectionString = value;
 }
 
-function formPayload(): ItemInput {
+function formPayload(privacy?: PrivacyUpdate): ItemInput {
   return {
     name: form.name, type: form.type, provider: form.provider,
     category: resolveStoredCategory(form.category, form.type),
     tags: tagsForSubmit(), favorite: form.favorite,
     secretData: { fields: { ...form.fields }, notes: form.notes },
+    ...(privacy ? { privacy } : {}),
   };
 }
 
-async function saveItem() {
+type PreparedPrivacy = {
+  update?: PrivacyUpdate;
+  key: string | null;
+  enabled: boolean;
+};
+
+async function preparePrivacyForSave(): Promise<PreparedPrivacy> {
+  const currentKey = form.originalPrivacy && privacyKey.value?.itemId === form.id
+    ? privacyKey.value.key
+    : "";
+  if (form.originalPrivacy && !currentKey) throw new Error("请先解锁隐私记录");
+  if (!form.privacyEnabled) {
+    return form.originalPrivacy
+      ? { update: { enabled: false, currentKey }, key: null, enabled: false }
+      : { key: null, enabled: false };
+  }
+  if (form.originalPrivacy && !form.privacyPassword) {
+    if (form.privacyPasswordConfirm) throw new Error("请输入隐私密码");
+    return { update: { enabled: true, currentKey }, key: currentKey, enabled: true };
+  }
+  if (!form.privacyPassword) throw new Error("请输入隐私密码");
+  if (form.privacyPassword !== form.privacyPasswordConfirm) throw new Error("两次输入的隐私密码不一致");
+  const salt = createPrivacySalt();
+  const iterations = PRIVACY_KDF_ITERATIONS;
+  const key = await derivePrivacyKey(form.privacyPassword, salt, iterations);
+  return {
+    update: { enabled: true, ...(currentKey ? { currentKey } : {}), key, salt, iterations },
+    key,
+    enabled: true,
+  };
+}
+
+async function commitSave() {
   if (!canSave.value) return;
   syncDatabaseConnectionString();
   saving.value = true;
   try {
-    if (form.id) {
-      await api(`/api/items/${form.id}`, { method: "PUT", body: JSON.stringify(formPayload()) });
+    const prepared = await preparePrivacyForSave();
+    const payload = formPayload(prepared.update);
+    const itemId = form.id;
+    if (itemId) {
+      await api(`/api/items/${itemId}`, { method: "PUT", body: JSON.stringify(payload) });
       announce("密钥已更新");
+      if (prepared.enabled && prepared.key) privacyKey.value = { itemId, key: prepared.key };
+      else clearPrivacyKey();
     } else {
-      await api("/api/items", { method: "POST", body: JSON.stringify(formPayload()) });
+      await api("/api/items", { method: "POST", body: JSON.stringify(payload) });
       announce("密钥已创建");
     }
     formOpen.value = false;
@@ -384,11 +432,33 @@ async function saveItem() {
   finally { saving.value = false; }
 }
 
+async function saveItem() {
+  if (!canSave.value) return;
+  if (form.originalPrivacy && !form.privacyEnabled) {
+    dialog.warning({
+      title: "取消隐私保护",
+      content: "取消后，登录后可直接查看此记录的字段和备注。",
+      positiveText: "取消保护",
+      negativeText: "取消",
+      onPositiveClick: () => commitSave(),
+    });
+    return;
+  }
+  await commitSave();
+}
+
+function clearPrivacyKey() {
+  privacyKey.value = null;
+  privacyBusy.value = false;
+}
+
 function clearSecretData() {
   secretData.value = null;
   secretItemId.value = "";
   secretLoading.value = false;
   secretError.value = "";
+  privacyError.value = "";
+  privacyBusy.value = false;
   copiedField.value = "";
   otpCode.value = "";
   otpBusy.value = false;
@@ -397,19 +467,74 @@ function clearSecretData() {
 async function loadSecretData(item: VaultItem, force = false) {
   const itemId = item.id;
   if (!force && secretItemId.value === itemId && secretData.value) return;
+  const key = privacyKey.value?.itemId === itemId ? privacyKey.value.key : "";
+  if (item.privacy && !key) {
+    secretLoading.value = false;
+    secretData.value = null;
+    secretItemId.value = itemId;
+    secretError.value = "";
+    privacyError.value = "";
+    otpCode.value = "";
+    return;
+  }
   secretLoading.value = true;
   secretError.value = "";
+  privacyError.value = "";
   secretData.value = null;
   secretItemId.value = itemId;
   otpCode.value = "";
   try {
-    const result = await api<{ secretData: VaultSecretData }>(`/api/items/${itemId}/access`, { method: "POST" });
+    const result = await api<{ secretData: VaultSecretData }>(`/api/items/${itemId}/access`, {
+      method: "POST",
+      ...(item.privacy ? { body: JSON.stringify({ privacyKey: key }) } : {}),
+    });
     if (selectedId.value === itemId) secretData.value = result.secretData;
   } catch (value) {
     if (value instanceof ApiError && value.status === 401) return logout();
-    if (selectedId.value === itemId) secretError.value = value instanceof Error ? value.message : "密钥内容读取失败";
+    if (selectedId.value === itemId) {
+      if (value instanceof ApiError && (
+        value.code === "PRIVACY_PASSWORD_INVALID"
+        || value.code === "PRIVACY_PASSWORD_REQUIRED"
+        || value.code === "PRIVACY_RATE_LIMITED"
+      )) {
+        clearPrivacyKey();
+        privacyError.value = value.message;
+      } else {
+        secretError.value = value instanceof Error ? value.message : "密钥内容读取失败";
+      }
+    }
   } finally {
     if (selectedId.value === itemId) secretLoading.value = false;
+  }
+}
+
+function privacyErrorMessage(value: unknown): string {
+  if (value instanceof Error && value.message === "PRIVACY_PARAMS_INVALID") return "隐私记录参数无效";
+  return value instanceof Error ? value.message : "隐私密码验证失败";
+}
+
+async function unlockPrivacy(password: string) {
+  const item = selected.value;
+  if (!item?.privacy || privacyBusy.value) return;
+  privacyBusy.value = true;
+  privacyError.value = "";
+  try {
+    const key = await derivePrivacyKey(password, item.privacy.salt, item.privacy.iterations);
+    const result = await api<{ secretData: VaultSecretData }>(`/api/items/${item.id}/access`, {
+      method: "POST",
+      body: JSON.stringify({ privacyKey: key }),
+    });
+    if (selectedId.value === item.id) {
+      privacyKey.value = { itemId: item.id, key };
+      secretItemId.value = item.id;
+      secretData.value = result.secretData;
+      secretError.value = "";
+    }
+  } catch (value) {
+    if (value instanceof ApiError && value.status === 401) return logout();
+    if (selectedId.value === item.id) privacyError.value = privacyErrorMessage(value);
+  } finally {
+    if (selectedId.value === item.id) privacyBusy.value = false;
   }
 }
 
@@ -426,9 +551,17 @@ async function copyField(fieldId: string) {
 
 async function generateOtp(item: VaultItem) {
   if (item.type !== "two-factor" || otpBusy.value) return;
+  const key = item.privacy ? (privacyKey.value?.itemId === item.id ? privacyKey.value.key : "") : "";
+  if (item.privacy && !key) {
+    showError(new Error("请先解锁隐私记录"));
+    return;
+  }
   otpBusy.value = true;
   try {
-    const result = await api<{ code: string; counter: string; updatedAt: number }>(`/api/items/${item.id}/otp/next`, { method: "POST" });
+    const result = await api<{ code: string; counter: string; updatedAt: number }>(`/api/items/${item.id}/otp/next`, {
+      method: "POST",
+      body: JSON.stringify(item.privacy ? { privacyKey: key } : {}),
+    });
     if (selectedId.value === item.id && secretData.value) {
       secretData.value.fields.counter = result.counter;
       otpCode.value = result.code;
@@ -437,18 +570,37 @@ async function generateOtp(item: VaultItem) {
     announce("HOTP 验证码已生成");
   } catch (value) {
     if (value instanceof ApiError && value.status === 401) return logout();
+    if (value instanceof ApiError && (
+      value.code === "PRIVACY_PASSWORD_INVALID"
+      || value.code === "PRIVACY_PASSWORD_REQUIRED"
+      || value.code === "PRIVACY_RATE_LIMITED"
+    )) {
+      if (selectedId.value === item.id) {
+        clearSecretData();
+        clearPrivacyKey();
+        privacyError.value = value.message;
+      }
+      return;
+    }
     showError(value);
     if (value instanceof ApiError && value.code === "OTP_COUNTER_CONFLICT") await loadSecretData(item, true);
   } finally { otpBusy.value = false; }
 }
 
 async function openEdit(item: VaultItem) {
-  if (secretItemId.value !== item.id || !secretData.value) await loadSecretData(item);
+  if (item.privacy) {
+    if (secretItemId.value !== item.id || !secretData.value
+      || privacyKey.value?.itemId !== item.id) return;
+  } else if (secretItemId.value !== item.id || !secretData.value) {
+    await loadSecretData(item);
+  }
   if (!secretData.value || secretItemId.value !== item.id) return;
   Object.assign(form, {
     id: item.id, name: item.name, type: item.type, provider: item.provider,
     category: resolveStoredCategory(item.category, item.type), tags: item.tags.join(", "), favorite: item.favorite,
     fields: { ...secretData.value.fields }, notes: secretData.value.notes,
+    privacyEnabled: Boolean(item.privacy), originalPrivacy: Boolean(item.privacy),
+    privacyPassword: "", privacyPasswordConfirm: "",
   });
   if (item.type === "database") applyDatabaseConnectionString();
   formOpen.value = true;
@@ -473,6 +625,8 @@ function removeItem(item: VaultItem) {
         await api(trashFilter.value ? `/api/items/${item.id}/permanent` : `/api/items/${item.id}`, { method: "DELETE" });
         announce(trashFilter.value ? "密钥已永久删除" : "密钥已移入回收站");
         selectedId.value = "";
+        clearSecretData();
+        clearPrivacyKey();
         await reloadFirstPage();
       } catch (value) { showError(value); }
     },
@@ -492,9 +646,20 @@ function generateField(fieldId: string) {
   announce("已生成新的随机值");
 }
 
-function clearFormFields() { form.fields = {}; form.notes = ""; }
+function clearFormFields() {
+  form.fields = {};
+  form.notes = "";
+  form.privacyEnabled = false;
+  form.originalPrivacy = false;
+  form.privacyPassword = "";
+  form.privacyPasswordConfirm = "";
+}
 function chooseCategory(category: string) { categoryFilter.value = category; trashFilter.value = false; filtersOpen.value = false; }
-function closeDetail() { selectedId.value = ""; clearSecretData(); }
+function closeDetail() {
+  selectedId.value = "";
+  clearSecretData();
+  clearPrivacyKey();
+}
 
 watch(() => form.type, () => {
   const valid = new Set(formTemplate.value.fields.map((field) => field.id));
@@ -599,10 +764,11 @@ onUnmounted(() => { window.clearTimeout(searchTimer); });
           <VaultDetailPane
             :selected="selected" :trash="trashFilter" :secret-data="secretData"
             :secret-loading="secretLoading" :secret-error="secretError" :copied-field="copiedField"
+            :privacy-error="privacyError" :privacy-busy="privacyBusy"
             :otp-code="otpCode" :otp-busy="otpBusy"
             @close="closeDetail" @favorite="toggleFavorite" @edit="openEdit"
             @restore="restoreItem" @remove="removeItem" @retry="loadSecretData($event, true)" @copy="copyField"
-            @generate-otp="generateOtp" @error="showError"
+            @unlock="unlockPrivacy" @generate-otp="generateOtp" @error="showError"
           />
         </NLayout>
       </template>

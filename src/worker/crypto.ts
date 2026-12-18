@@ -1,5 +1,6 @@
-import type { VaultSecretData } from "../shared/types";
+import type { PrivacyEnvelope, VaultSecretData } from "../shared/types";
 import { base64UrlToBytes, base64UrlToText, bytesToBase64Url, textToBase64Url } from "../shared/base64-url";
+import { isValidPrivacyEnvelope } from "../shared/privacy";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -50,8 +51,50 @@ async function deriveVaultKey(secret: string): Promise<CryptoKey> {
   );
 }
 
-function aad(itemId: string, itemType: string, version = 1): Uint8Array {
-  return encoder.encode(`cfkey:item:${version}:${itemId}:${itemType}`);
+function aad(purpose: string, itemId: string, itemType: string, version = 1): Uint8Array {
+  if (purpose === "item") {
+    return encoder.encode(`cfkey:item:${version}:${itemId}:${itemType}`);
+  }
+  return encoder.encode(`cfkey:${purpose}:v${version}:${itemId}:${itemType}`);
+}
+
+function itemAadVariants(itemId: string, itemType: string, version = 1): Uint8Array[] {
+  return [
+    aad("item", itemId, itemType, version),
+    encoder.encode(`cfkey:item:v${version}:${itemId}:${itemType}`),
+  ];
+}
+
+async function encryptWithAad(secret: string, additionalData: Uint8Array, plaintext: Uint8Array): Promise<{ ciphertext: string; iv: string; version: number }> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv as BufferSource, additionalData: additionalData as BufferSource },
+    await deriveVaultKey(secret),
+    plaintext as BufferSource,
+  );
+  return { ciphertext: bytesToBase64Url(new Uint8Array(encrypted)), iv: bytesToBase64Url(iv), version: 1 };
+}
+
+async function decryptWithAad(secrets: string[], additionalData: Uint8Array, ciphertext: string, iv: string): Promise<{ plaintext: Uint8Array; secretIndex: number }> {
+  for (let index = 0; index < secrets.length; index += 1) {
+    const secret = secrets[index];
+    if (!secret) continue;
+    try {
+      const plaintext = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: base64UrlToBytes(iv) as BufferSource,
+          additionalData: additionalData as BufferSource,
+        },
+        await deriveVaultKey(secret),
+        base64UrlToBytes(ciphertext) as BufferSource,
+      );
+      return { plaintext: new Uint8Array(plaintext), secretIndex: index };
+    } catch {
+      // Try the previous deployment secret when rotation is in progress.
+    }
+  }
+  throw new Error("VAULT_DECRYPT_FAILED");
 }
 
 export async function encryptSecretData(
@@ -60,14 +103,7 @@ export async function encryptSecretData(
   itemType: string,
   data: VaultSecretData,
 ): Promise<{ ciphertext: string; iv: string; version: number }> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plaintext = encoder.encode(JSON.stringify(data));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: iv as BufferSource, additionalData: aad(itemId, itemType) as BufferSource },
-    await deriveVaultKey(secret),
-    plaintext,
-  );
-  return { ciphertext: bytesToBase64Url(new Uint8Array(encrypted)), iv: bytesToBase64Url(iv), version: 1 };
+  return encryptWithAad(secret, aad("item", itemId, itemType), encoder.encode(JSON.stringify(data)));
 }
 
 export async function decryptSecretData(
@@ -77,24 +113,54 @@ export async function decryptSecretData(
   ciphertext: string,
   iv: string,
   version = 1,
-): Promise<{ data: VaultSecretData; secretIndex: number }> {
-  for (let index = 0; index < secrets.length; index += 1) {
-    const secret = secrets[index];
-    if (!secret) continue;
+): Promise<{ data: VaultSecretData; secretIndex: number; needsRewrap: boolean }> {
+  const variants = itemAadVariants(itemId, itemType, version);
+  for (let variantIndex = 0; variantIndex < variants.length; variantIndex += 1) {
     try {
-      const plaintext = await crypto.subtle.decrypt(
-        {
-          name: "AES-GCM",
-          iv: base64UrlToBytes(iv) as BufferSource,
-          additionalData: aad(itemId, itemType, version) as BufferSource,
-        },
-        await deriveVaultKey(secret),
-        base64UrlToBytes(ciphertext) as BufferSource,
-      );
-      return { data: JSON.parse(decoder.decode(plaintext)) as VaultSecretData, secretIndex: index };
-    } catch {
-      // Try the previous deployment secret when rotation is in progress.
+      const result = await decryptWithAad(secrets, variants[variantIndex], ciphertext, iv);
+      try {
+        return {
+          data: JSON.parse(decoder.decode(result.plaintext)) as VaultSecretData,
+          secretIndex: result.secretIndex,
+          // Ciphertext written during the v-prefixed AAD regression is read with
+          // the compatibility AAD. The caller can re-encrypt it with the
+          // original format again.
+          needsRewrap: variantIndex > 0,
+        };
+      } catch {
+        // Try the other AAD variant before reporting a decryption failure.
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "VAULT_DECRYPT_FAILED") throw error;
     }
   }
   throw new Error("VAULT_DECRYPT_FAILED");
+}
+
+export async function encryptPrivacyEnvelope(
+  secret: string,
+  itemId: string,
+  itemType: string,
+  envelope: PrivacyEnvelope,
+): Promise<{ ciphertext: string; iv: string; version: number }> {
+  return encryptWithAad(secret, aad("privacy-wrap", itemId, itemType), encoder.encode(JSON.stringify(envelope)));
+}
+
+export async function decryptPrivacyEnvelope(
+  secrets: string[],
+  itemId: string,
+  itemType: string,
+  ciphertext: string,
+  iv: string,
+  version = 1,
+): Promise<{ envelope: PrivacyEnvelope; secretIndex: number }> {
+  const result = await decryptWithAad(secrets, aad("privacy-wrap", itemId, itemType, version), ciphertext, iv);
+  try {
+    const parsed = JSON.parse(decoder.decode(result.plaintext)) as unknown;
+    if (!isValidPrivacyEnvelope(parsed)) throw new Error("PRIVACY_DATA_INVALID");
+    return { envelope: parsed, secretIndex: result.secretIndex };
+  } catch (error) {
+    if (error instanceof Error && error.message === "PRIVACY_DATA_INVALID") throw error;
+    throw new Error("PRIVACY_DATA_INVALID");
+  }
 }

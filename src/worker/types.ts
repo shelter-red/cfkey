@@ -16,6 +16,8 @@ export type VaultItemRow = {
   category: string;
   tags_json: string;
   favorite: number;
+  privacy_salt: string | null;
+  privacy_iterations: number | null;
   ciphertext: string;
   encryption_iv: string;
   encryption_version: number;
@@ -26,10 +28,11 @@ export type VaultItemRow = {
 
 export type VaultItemListRow = Pick<
   VaultItemRow,
-  "id" | "name" | "type" | "provider" | "category" | "tags_json" | "favorite" | "deleted_at" | "created_at" | "updated_at"
+  "id" | "name" | "type" | "provider" | "category" | "tags_json" | "favorite"
+  | "privacy_salt" | "privacy_iterations" | "deleted_at" | "created_at" | "updated_at"
 >;
 
 export type VaultCipherRow = Pick<
   VaultItemRow,
-  "id" | "type" | "ciphertext" | "encryption_iv" | "encryption_version"
+  "id" | "type" | "privacy_salt" | "privacy_iterations" | "ciphertext" | "encryption_iv" | "encryption_version"
 >;
