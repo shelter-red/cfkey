@@ -1,4 +1,4 @@
-export type DatabaseFields = Partial<Record<"engine" | "host" | "port" | "database" | "username" | "password", string>>;
+export type DatabaseFields = Partial<Record<"engine" | "host" | "port" | "database" | "username" | "password" | "options", string>>;
 
 function decodePart(value: string): string {
   try { return decodeURIComponent(value); } catch { return value; }
@@ -14,7 +14,8 @@ export function buildDatabaseConnectionString(fields: DatabaseFields): string {
   const auth = user ? `${encodeURIComponent(user)}${password ? `:${encodeURIComponent(password)}` : ""}@` : "";
   const port = fields.port?.trim() ? `:${fields.port.trim()}` : "";
   const database = fields.database?.trim() ? `/${encodeURIComponent(fields.database.trim())}` : "";
-  return `${engine || "postgresql"}://${auth}${encodedHost}${port}${database}`;
+  const options = fields.options?.trim();
+  return `${engine || "postgresql"}://${auth}${encodedHost}${port}${database}${options ? `?${options.replace(/^\?/, "")}` : ""}`;
 }
 
 function parseKeyValueConnectionString(value: string): DatabaseFields {
@@ -29,6 +30,7 @@ function parseKeyValueConnectionString(value: string): DatabaseFields {
     else if (["user", "userid", "username", "uid"].includes(key)) fields.username = entry;
     else if (["password", "pwd"].includes(key)) fields.password = entry;
     else if (["engine", "driver"].includes(key)) fields.engine = entry;
+    else if (["options", "query", "parameters", "connectionoptions"].includes(key)) fields.options = entry;
   }
   return fields;
 }
@@ -45,6 +47,7 @@ export function parseDatabaseConnectionString(value: string): DatabaseFields {
       host: url.hostname.replace(/^\[|\]$/g, ""),
       port: url.port,
       database: url.pathname && url.pathname !== "/" ? decodePart(url.pathname.slice(1)) : "",
+      ...(url.search ? { options: url.search.slice(1) } : {}),
     };
   } catch {
     return parseKeyValueConnectionString(raw);

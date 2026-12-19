@@ -18,6 +18,15 @@ describe("database connection strings", () => {
       .toEqual({ engine: "mysql", host: "db.example.com", port: "3306", database: "app", username: "root", password: "p@ss" });
   });
 
+  it("preserves PostgreSQL SSL and channel binding query options", () => {
+    const value = "postgresql://db.example.com/app?sslmode=require&channel_binding=require";
+    expect(parseDatabaseConnectionString(value)).toEqual({
+      engine: "postgresql", host: "db.example.com", port: "", database: "app",
+      username: "", password: "", options: "sslmode=require&channel_binding=require",
+    });
+    expect(buildDatabaseConnectionString(parseDatabaseConnectionString(value))).toBe(value);
+  });
+
   it("parses a semicolon connection string into database form fields", () => {
     expect(parseDatabaseConnectionString("Server=db.internal;Port=1433;Database=main;User ID=admin;Password=secret"))
       .toMatchObject({ host: "db.internal", port: "1433", database: "main", username: "admin", password: "secret" });

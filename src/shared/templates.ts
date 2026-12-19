@@ -76,6 +76,7 @@ export const SECRET_TEMPLATES: SecretTemplate[] = [
       { id: "username", label: "用户名", kind: "text", sensitive: true, copyable: true },
       { id: "password", label: "密码", kind: "password", sensitive: true, copyable: true, generate: "random" },
       { id: "connectionString", label: "连接字符串", kind: "textarea", sensitive: true, copyable: true, placeholder: "粘贴已有连接串会自动拆分到上方字段" },
+      { id: "options", label: "连接参数", kind: "text", sensitive: true, copyable: true, hidden: true },
     ],
   },
   {
